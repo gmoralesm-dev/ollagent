@@ -15,8 +15,8 @@ from dataclasses import dataclass, field
 #   OLLAMA_KEEP_ALIVE=-1        keep model loaded in VRAM between calls
 _DEFAULT_OLLAMA_URL = "http://localhost:11434"
 
-# Reasonable default for the huihui_ai/qwen3.5-abliterated:9b class of models.
-_DEFAULT_MODEL = "huihui_ai/qwen3.5-abliterated:9b"
+# Default model: qwen2.5-coder:3b fits fully within 4GB VRAM on GTX 960M and has native tool calling.
+_DEFAULT_MODEL = "qwen2.5-coder:3b"
 
 
 @dataclass
