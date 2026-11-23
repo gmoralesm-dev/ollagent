@@ -559,6 +559,12 @@ def main(argv=None) -> int:
         print(gpu.report(cfg, llm))
         return 0
 
+    # Evict any other models from VRAM so the target model gets 100% of the GPU budget
+    for rm in llm.running_models():
+        rm_name = rm.get("name") or rm.get("model") or ""
+        if rm_name and rm_name != cfg.model and not rm_name.startswith(cfg.model + ":"):
+            llm.unload_model(rm_name)
+
     if args.benchmark is not None:
         bench_model = args.benchmark or cfg.model
         ctx_note = f"num_ctx={args.ctx}" if args.ctx else "auto num_ctx"
