@@ -200,6 +200,8 @@ class Agent:
             self.messages[0] = {"role": "system", "content": self.sys_prompt}
         self.messages.append({"role": "user", "content": task})
         final = ""
+        tool_call_counts: Dict[str, int] = {}  # guard against infinite tool loops
+        print("\033[90m[thinking...]\033[0m", end="", flush=True)
         try:
             for _ in range(self.cfg.max_iterations):
                 reply, tool_calls = self._request(self.messages)
@@ -210,6 +212,20 @@ class Agent:
                             "content": reply,
                             "tool_calls": tool_calls,
                         })
+                        # Count per-tool calls; nudge the model to stop if it loops.
+                        for tc in tool_calls:
+                            fn_name = str((tc.get("function") or {}).get("name") or "")
+                            tool_call_counts[fn_name] = tool_call_counts.get(fn_name, 0) + 1
+                            if tool_call_counts[fn_name] > 3:
+                                self.messages.append({
+                                    "role": "tool",
+                                    "tool_name": fn_name,
+                                    "content": (
+                                        "[system] You have already called this tool multiple times. "
+                                        "Stop calling tools now and give the user a final answer "
+                                        "based on the information you have already gathered."
+                                    ),
+                                })
                         stop = self._run_tool_calls(tool_calls)
                         if stop is not None:
                             final = stop
@@ -259,15 +275,21 @@ class Agent:
                     self.messages.append({"role": "assistant", "content": reply})
                     self.messages.append({"role": "user", "content": (
                         f"[parse error]\n{decision}")})
+            else:
+                # for-else: loop exhausted max_iterations without a final answer.
+                print(
+                    "\n\033[33m[agent] Reached the iteration limit without a complete "
+                    "answer. The model may be looping on tool calls.\n"
+                    "  • Type \'new\' to start a fresh session\n"
+                    "  • Or try rephrasing your question\033[0m"
+                )
         except KeyboardInterrupt:
-            # Graceful stop (like Agy/Cline's stop button). We keep the
-            # conversation so far so the user can resume or give a new task.
+            # Graceful stop (like Agy/Cline's stop button).
             self.last_stopped = True
             print("\n\033[33m[stop] — task interrupted. "
-                  "Type a new instruction to continue, or 'exit' to quit.\033[0m")
+                  "Type a new instruction to continue, or \'exit\' to quit.\033[0m")
         self.last_answer = final
         return final
-
     def _chat_run(self, task: str) -> str:
         """Pure conversational turn: no JSON, no tools, natural reply."""
         self.messages.append({"role": "user", "content": task})

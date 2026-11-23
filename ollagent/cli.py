@@ -170,6 +170,38 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> None:
         cfg.keep_alive = args.keepalive
 # -- session persistence ------------------------------------------------
 
+def _session_looks_stale(messages: list) -> bool:
+    """Return True if the session looks like old-format pure-chat history.
+
+    Old sessions (pre-v0.6) had the assistant replying in plain prose with no
+    tool calls and no JSON protocol.  Loading them into the new agent loop
+    confuses small models because the history contradicts the new system prompt.
+    We detect this by checking whether *any* assistant message is a valid JSON
+    object matching the agent protocol or has native tool_calls — if none are,
+    the session is chat-only.
+    """
+    import json as _json
+    assistant_msgs = [m for m in messages if m.get("role") == "assistant"]
+    if not assistant_msgs:
+        return False          # empty history is fine
+    for m in assistant_msgs:
+        # Native tool-calls present → new-format session
+        if m.get("tool_calls"):
+            return False
+        c = str(m.get("content") or "").strip()
+        if not c:
+            continue
+        try:
+            obj = _json.loads(c)
+            if isinstance(obj, dict) and (
+                "tool" in obj or "done" in obj or obj.get("type") == "answer"
+            ):
+                return False  # found at least one protocol message → not stale
+        except _json.JSONDecodeError:
+            pass
+    return True   # all assistant messages are plain prose → old chat session
+
+
 def _load_session(path: str) -> list:
     """Return saved messages from a session file, or [] if none/invalid."""
     if not path or not os.path.isfile(path):
@@ -368,8 +400,16 @@ def main(argv=None) -> int:
     if session_file and not args.fresh:
         loaded_messages = _load_session(session_file)
         if loaded_messages:
-            print(f"\033[90m[resumed session: {len(loaded_messages)} messages "
-                  f"from {session_file}]\033[0m")
+            if _session_looks_stale(loaded_messages):
+                print(
+                    f"\033[33m[session] Loaded {len(loaded_messages)} messages from "
+                    f"{session_file}, but they look like old-format chat history\n"
+                    f"  (pre-v0.6, no tool-call protocol). This may confuse the model.\n"
+                    f"  Tip: type 'new' to start a fresh session, or run with --fresh.\033[0m"
+                )
+            else:
+                print(f"\033[90m[resumed session: {len(loaded_messages)} messages "
+                      f"from {session_file}]\033[0m")
 
     agent = Agent(cfg, history=loaded_messages)
 
