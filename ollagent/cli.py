@@ -340,8 +340,55 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             print("  forget <k>            remove a fact from persistent memory")
             print("  stream on/off         toggle real-time token streaming")
             print("  reflexion on/off      toggle self-critique & retry on task failure")
+            print("  model [name]          switch model or list available models (like /model)")
             print("  new                   clear conversation history and start fresh")
             print("  exit / quit / q       save session and exit")
+            continue
+        if low in ("model", "/model"):
+            models = agent.llm.list_models()
+            if not models:
+                print("Could not retrieve models (is Ollama running?).")
+            else:
+                print("Installed models:")
+                for m in models:
+                    m_name = m.get("name") or m.get("model") or str(m)
+                    size_gb = (m.get("size", 0) or 0) / (1024**3)
+                    caps = m.get("details", {}).get("capabilities", []) or m.get("capabilities", [])
+                    caps_str = ", ".join(caps) if caps else ""
+                    tag = f" ({caps_str})" if caps_str else ""
+                    active = "  * " if m_name == cfg.model else "    "
+                    suffix = " \033[92m(active)\033[0m" if m_name == cfg.model else ""
+                    print(f"{active}{m_name:<42} {size_gb:>5.2f} GB{tag}{suffix}")
+                print("\nTo switch: model <name> (e.g. model qwen2.5-coder:3b)")
+            continue
+        if low.startswith("model ") or low.startswith("/model "):
+            target = task.strip().split(maxsplit=1)[1].strip()
+            if target:
+                models = agent.llm.list_models()
+                model_names = [m.get("name") or m.get("model") or str(m) for m in models]
+                matched = None
+                for mn in model_names:
+                    if target.lower() == mn.lower():
+                        matched = mn
+                        break
+                if not matched:
+                    candidates = [mn for mn in model_names if target.lower() in mn.lower()]
+                    if len(candidates) == 1:
+                        matched = candidates[0]
+                    elif len(candidates) > 1:
+                        print(f"Ambiguous model name '{target}'. Matching candidates:")
+                        for c in candidates:
+                            print(f"  • {c}")
+                        continue
+                    else:
+                        matched = target
+                agent.switch_model(matched)
+                fitted = gpu.suggest_ctx(cfg, agent.llm)
+                if fitted and fitted != cfg.num_ctx:
+                    cfg.num_ctx = fitted
+                    print(f"\033[90m[auto-fit] adjusted num_ctx to {fitted} for VRAM\033[0m")
+                tool_note = "native tools" if agent.native_tools else "JSON prompt"
+                print(f"\033[92m[switched to model: {matched} ({tool_note}, ctx: {cfg.num_ctx})]\033[0m")
             continue
         if low in ("plan", "/plan", "plan auto"):
             cfg.plan_mode = "auto"

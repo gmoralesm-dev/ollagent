@@ -229,6 +229,22 @@ class Agent:
         self.last_answer = ""
         self.last_stopped = False
 
+    def switch_model(self, model_name: str) -> None:
+        """Switch the active model dynamically, keeping conversation history."""
+        self.cfg.model = model_name
+        self.llm = Ollama(self.cfg)
+        self.native_tools = "tools" in self.llm.capabilities()
+        self.ollama_tools = build_ollama_tools() if self.native_tools else []
+        self.sys_prompt = build_system_prompt(
+            self.cfg.workspace,
+            use_native_tools=self.native_tools,
+            memory_context=self.memory.get_context_block(),
+        )
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0] = {"role": "system", "content": self.sys_prompt}
+        else:
+            self.messages.insert(0, {"role": "system", "content": self.sys_prompt})
+
     # -- complexity detection & planning ------------------------------
 
     # Keywords that strongly hint at a multi-step task.
