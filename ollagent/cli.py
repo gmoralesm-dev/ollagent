@@ -533,8 +533,10 @@ def main(argv=None) -> int:
         except OllamaError as exc:
             print(f"\033[31m{exc}\033[0m")
             return 1
-        if final and not agent.last_stopped:
+        if final and not agent.last_stopped and not getattr(agent, "streamed_this_turn", False):
             print(f"\n\033[92m==\033[0m{final}")
+        elif getattr(agent, "streamed_this_turn", False):
+            print()
         elif agent.last_stopped:
             print("\n[task stopped mid-way]")
 
