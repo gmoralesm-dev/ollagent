@@ -14,9 +14,31 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Callable, Dict, List
+from typing import Any, Callable, Dict, List, Optional
 
 from .config import Config
+
+# ---------------------------------------------------------------------------
+# In-session tool result cache (avoids redundant HTTP calls within one task)
+# ---------------------------------------------------------------------------
+_cache: Dict[str, str] = {}
+_CACHE_MAX = 50
+
+
+def _cache_get(key: str) -> Optional[str]:
+    return _cache.get(key)
+
+
+def _cache_set(key: str, val: str) -> None:
+    if len(_cache) >= _CACHE_MAX:
+        oldest = next(iter(_cache))
+        del _cache[oldest]
+    _cache[key] = val
+
+
+def clear_tool_cache() -> None:
+    """Clear all cached tool results (call on 'new' or session start)."""
+    _cache.clear()
 
 # JSON schema for each tool (also used to build the model prompt).
 TOOL_SCHEMAS: List[Dict[str, Any]] = [
@@ -378,6 +400,11 @@ def _web_search(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     max_results = int(args.get("max_results") or 5)
     max_results = max(1, min(max_results, 10))
 
+    cache_key = f"search:{query}:{max_results}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return ToolResult(cached)
+
     url_lite = "https://lite.duckduckgo.com/lite/"
     data = urllib.parse.urlencode({"q": query}).encode("utf-8")
     req = urllib.request.Request(
@@ -425,7 +452,9 @@ def _web_search(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
             rows.append(f"{i}. {clean_title}\n   URL: {raw_url}")
 
     out = f"Web search results for '{query}':\n\n" + "\n\n".join(rows)
-    return ToolResult(out[:6000])
+    result_text = out[:6000]
+    _cache_set(cache_key, result_text)
+    return ToolResult(result_text)
 
 
 def _fetch_web_page(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
@@ -437,6 +466,11 @@ def _fetch_web_page(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
 
     max_chars = int(args.get("max_chars") or 4000)
     max_chars = max(500, min(max_chars, 12000))
+
+    cache_key = f"fetch:{url}:{max_chars}"
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return ToolResult(cached)
 
     req = urllib.request.Request(
         url,
@@ -475,7 +509,9 @@ def _fetch_web_page(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     if len(clean) > max_chars:
         clean = clean[:max_chars] + f"\n... [truncated; total {len(clean)} characters]"
 
-    return ToolResult(f"--- Content from {url} ---\n{clean}")
+    result_text = f"--- Content from {url} ---\n{clean}"
+    _cache_set(cache_key, result_text)
+    return ToolResult(result_text)
 
 
 def _run_command(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:

@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from typing import Any, List, Mapping, Optional
+from typing import Any, Generator, List, Mapping, Optional
 
 from .config import Config
 
@@ -47,6 +47,35 @@ def _post(url: str, payload: Mapping[str, Any], timeout: int = 600) -> _Response
         ) from exc
     except TimeoutError as exc:
         raise OllamaError(f"Request to {url} timed out.") from exc
+
+
+def _stream_post(
+    url: str, payload: Mapping[str, Any], timeout: int = 600
+) -> Generator[dict, None, None]:
+    """POST JSON to Ollama with stream=True and yield decoded JSON dicts line-by-line."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            while True:
+                line = resp.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if line:
+                    try:
+                        yield json.loads(line.decode("utf-8"))
+                    except json.JSONDecodeError:
+                        pass
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise OllamaError(f"HTTP {exc.code} from {url}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise OllamaError(f"Could not reach Ollama at {url}: {exc.reason}") from exc
 
 
 class Ollama:
@@ -114,14 +143,15 @@ class Ollama:
         num_ctx: int,
         format_json: bool = True,
         tools: Optional[List[Mapping[str, Any]]] = None,
-    ) -> tuple[str, List[Mapping[str, Any]], str]:
+    ) -> tuple[str, List[Mapping[str, Any]], str, dict]:
         """Send a chat request.
 
         Returns:
-            (content, tool_calls, done_reason) — the assistant's text reply,
-            any native tool calls the model made, and why generation stopped
-            ("stop", "length", ...). `content` may be empty when the stop
-            reason is "length".
+            (content, tool_calls, done_reason, token_usage) — the assistant's
+            text reply, any native tool calls the model made, why generation
+            stopped ("stop", "length", ...), and a dict with
+            ``prompt_tokens`` / ``completion_tokens``.  ``content`` may be
+            empty when the stop reason is ``"length"``.
         """
         payload: dict[str, Any] = {
             "model": self.cfg.model,
@@ -148,11 +178,78 @@ class Ollama:
         data = resp.json()
         msg = data.get("message") or {}
         tool_calls = msg.get("tool_calls") or []
+        token_usage = {
+            "prompt_tokens": int(data.get("prompt_eval_count") or 0),
+            "completion_tokens": int(data.get("eval_count") or 0),
+        }
         return (
             str(msg.get("content") or ""),
             [tc for tc in tool_calls if isinstance(tc, dict)],
             str(data.get("done_reason") or ""),
+            token_usage,
         )
+
+    def chat_stream(
+        self,
+        messages: List[Mapping[str, Any]],
+        *,
+        temperature: float,
+        num_ctx: int,
+        format_json: bool = False,
+        tools: Optional[List[Mapping[str, Any]]] = None,
+        on_token=None,
+    ) -> tuple[str, List[Mapping[str, Any]], str, dict]:
+        """Send a streaming chat request.
+
+        Streams tokens as they arrive, calling ``on_token(token)`` for each
+        content chunk (or printing to stdout when ``on_token`` is None).
+
+        Returns:
+            (full_content, tool_calls, done_reason, token_usage) — same shape
+            as :meth:`chat`, assembled from the stream.
+        """
+        payload: dict[str, Any] = {
+            "model": self.cfg.model,
+            "messages": messages,
+            "stream": True,
+            "think": self.cfg.think,
+            "options": {
+                "temperature": temperature,
+                "num_ctx": num_ctx,
+            },
+        }
+        if self.cfg.keep_alive:
+            payload["keep_alive"] = self.cfg.keep_alive
+        if tools:
+            payload["tools"] = tools
+        elif format_json:
+            payload["format"] = "json"
+
+        full_content: str = ""
+        tool_calls: List[Mapping[str, Any]] = []
+        done_reason: str = ""
+        token_usage: dict = {"prompt_tokens": 0, "completion_tokens": 0}
+
+        for chunk in _stream_post(f"{self.base}/api/chat", payload):
+            msg = chunk.get("message") or {}
+            token = msg.get("content") or ""
+            if token:
+                full_content += token
+                if on_token is not None:
+                    on_token(token)
+                else:
+                    print(token, end="", flush=True)
+
+            if chunk.get("done"):
+                done_reason = str(chunk.get("done_reason") or "")
+                token_usage = {
+                    "prompt_tokens": int(chunk.get("prompt_eval_count") or 0),
+                    "completion_tokens": int(chunk.get("eval_count") or 0),
+                }
+                raw_tcs = msg.get("tool_calls") or []
+                tool_calls = [tc for tc in raw_tcs if isinstance(tc, dict)]
+
+        return full_content, tool_calls, done_reason, token_usage
 
     # -- one-shot generation (used by the GPU benchmark) ----------------
     def generate(

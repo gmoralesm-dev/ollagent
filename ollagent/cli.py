@@ -86,6 +86,22 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Task decomposition mode. 'auto' (default): split complex "
                         "tasks into subtasks automatically. 'always': always plan. "
                         "'off': classic single-loop behaviour.")
+    p.add_argument("--stream", dest="stream", action="store_true", default=None,
+                   help="Stream model output in real time (default: on).")
+    p.add_argument("--no-stream", dest="stream", action="store_false",
+                   help="Disable streaming output.")
+    p.add_argument("--tokens", dest="tokens", action="store_true", default=None,
+                   help="Show token usage after each turn (default: on).")
+    p.add_argument("--no-tokens", dest="tokens", action="store_false",
+                   help="Hide token usage.")
+    p.add_argument("--reflexion", dest="reflexion", action="store_true", default=None,
+                   help="Self-evaluation and retry loop on task failure (default: on).")
+    p.add_argument("--no-reflexion", dest="reflexion", action="store_false",
+                   help="Disable reflexion loop.")
+    p.add_argument("--fast-model", default=None,
+                   help="Small/fast model for planning, reflexion, and compression.")
+    p.add_argument("--watch", nargs="?", const=".", default=None, metavar="PATH",
+                   help="Watch PATH for file changes and re-run task automatically.")
     return p
 
 
@@ -174,6 +190,14 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> None:
         cfg.keep_alive = args.keepalive
     if args.plan:
         cfg.plan_mode = args.plan
+    if args.stream is not None:
+        cfg.stream = args.stream
+    if args.tokens is not None:
+        cfg.show_tokens = args.tokens
+    if args.reflexion is not None:
+        cfg.reflexion = args.reflexion
+    if args.fast_model:
+        cfg.fast_model = args.fast_model
 # -- session persistence ------------------------------------------------
 
 def _session_looks_stale(messages: list) -> bool:
@@ -304,15 +328,20 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             continue
         if low in ("help", "/help", "?"):
             print("Commands:")
-            print("  agent / /agent  switch to agent mode (tools + web enabled — DEFAULT)")
-            print("  chat / /chat    switch to chat mode (conversational only, no tools)")
-            print("  auto / /auto    same as agent — alias")
-            print("  auto / /auto    switch to auto mode (auto-routes tasks vs questions)")
-            print("  plan            enable Plan-and-Execute (auto-decompose complex tasks)")
-            print("  plan always     always decompose every task into subtasks")
-            print("  plan off        disable planning (classic single-loop)")
-            print("  new             clear conversation history and start fresh")
-            print("  exit / quit / q save session and exit")
+            print("  agent / /agent        switch to agent mode (tools + web enabled — DEFAULT)")
+            print("  chat / /chat          switch to chat mode (conversational only, no tools)")
+            print("  auto / /auto          switch to auto mode (agent loop handles everything)")
+            print("  plan                  enable Plan-and-Execute (auto-decompose complex tasks)")
+            print("  plan always           always decompose every task into subtasks")
+            print("  plan off              disable planning (classic single-loop)")
+            print("  branch <name>         branch session to .ollagent_session_<name>.json")
+            print("  memory                show persistent facts remembered across sessions")
+            print("  remember <k>=<v>      store a fact manually in persistent memory")
+            print("  forget <k>            remove a fact from persistent memory")
+            print("  stream on/off         toggle real-time token streaming")
+            print("  reflexion on/off      toggle self-critique & retry on task failure")
+            print("  new                   clear conversation history and start fresh")
+            print("  exit / quit / q       save session and exit")
             continue
         if low in ("plan", "/plan", "plan auto"):
             cfg.plan_mode = "auto"
@@ -325,6 +354,56 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
         if low in ("plan off", "/plan off", "noplan", "/noplan"):
             cfg.plan_mode = "off"
             print("Plan mode: off — classic single agent loop, no decomposition.")
+            continue
+        if low in ("stream on", "/stream on"):
+            cfg.stream = True
+            print("Token streaming: ON")
+            continue
+        if low in ("stream off", "/stream off"):
+            cfg.stream = False
+            print("Token streaming: OFF")
+            continue
+        if low in ("reflexion on", "/reflexion on"):
+            cfg.reflexion = True
+            print("Reflexion loop: ON")
+            continue
+        if low in ("reflexion off", "/reflexion off"):
+            cfg.reflexion = False
+            print("Reflexion loop: OFF")
+            continue
+        if low.startswith("branch ") or low.startswith("/branch "):
+            bname = task.strip().split(maxsplit=1)[1].strip()
+            if bname:
+                bfile = os.path.join(cfg.workspace, f".ollagent_session_{bname}.json")
+                _save_session(bfile, cfg, agent.history())
+                print(f"\033[92m[branched session saved to {bfile}]\033[0m")
+            continue
+        if low in ("memory", "/memory"):
+            facts = agent.memory.facts
+            if not facts:
+                print("Memory is empty (no stored facts).")
+            else:
+                print("Persistent memory:")
+                for k, v in facts.items():
+                    print(f"  {k}: {v}")
+            continue
+        if low.startswith("remember ") or low.startswith("/remember "):
+            arg = task.strip().split(maxsplit=1)[1].strip()
+            if "=" in arg:
+                rk, _, rv = arg.partition("=")
+                agent.memory.set(rk.strip(), rv.strip())
+                agent.memory.save()
+                print(f"Remembered: {rk.strip()} = {rv.strip()}")
+            else:
+                print("Usage: remember <key>=<value>")
+            continue
+        if low.startswith("forget ") or low.startswith("/forget "):
+            fk = task.strip().split(maxsplit=1)[1].strip()
+            if agent.memory.forget(fk):
+                agent.memory.save()
+                print(f"Forgot: {fk}")
+            else:
+                print(f"'{fk}' was not found in memory.")
             continue
 
         # Route: only use pure chat (no tools) when explicitly forced with --chat or
@@ -342,8 +421,17 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             print("\n[task stopped] say a new instruction to resume, "
                   "or 'exit' to quit.\n")
             agent.last_stopped = False
-        elif final:
+        elif final and not getattr(agent, "streamed_this_turn", False):
             print(f"\n{final}")
+        elif getattr(agent, "streamed_this_turn", False):
+            print()
+
+        if getattr(cfg, "show_tokens", True):
+            tok = getattr(agent, "last_tokens", {})
+            p_tok = tok.get("prompt_tokens", 0)
+            c_tok = tok.get("completion_tokens", 0)
+            if p_tok or c_tok:
+                print(f"\033[90m[tokens: {c_tok} gen, {p_tok} prompt]\033[0m")
 
         _save_session(session_file, cfg, agent.history())
 
@@ -449,9 +537,49 @@ def main(argv=None) -> int:
             print(f"\n\033[92m==\033[0m{final}")
         elif agent.last_stopped:
             print("\n[task stopped mid-way]")
+
+        if getattr(cfg, "show_tokens", True):
+            tok = getattr(agent, "last_tokens", {})
+            p_tok = tok.get("prompt_tokens", 0)
+            c_tok = tok.get("completion_tokens", 0)
+            if p_tok or c_tok:
+                print(f"\033[90m[tokens: {c_tok} gen, {p_tok} prompt]\033[0m")
+
         if session_file:
             _save_session(session_file, cfg, agent.history())
             print(f"\033[90m[session saved to {session_file}]\033[0m")
+
+        if args.watch:
+            import time
+            watch_target = os.path.abspath(args.watch)
+            def _poll(p: str) -> dict:
+                m = {}
+                if os.path.isfile(p):
+                    try: m[p] = os.path.getmtime(p)
+                    except OSError: pass
+                    return m
+                for r, _, fls in os.walk(p):
+                    if any(part.startswith(".") for part in r.split(os.sep)):
+                        continue
+                    for f in fls:
+                        if not f.startswith("."):
+                            fp = os.path.join(r, f)
+                            try: m[fp] = os.path.getmtime(fp)
+                            except OSError: pass
+                return m
+            print(f"\n\033[90m[watch] Watching {watch_target} for changes... (Ctrl+C to exit)\033[0m")
+            last_mtimes = _poll(watch_target)
+            try:
+                while True:
+                    time.sleep(1.0)
+                    cur = _poll(watch_target)
+                    changed = [f for f, mt in cur.items() if f not in last_mtimes or last_mtimes[f] != mt]
+                    if changed:
+                        print(f"\n\033[36m[watch] Change detected in {os.path.basename(changed[0])} — re-running task...\033[0m")
+                        last_mtimes = cur
+                        agent.run(task)
+            except KeyboardInterrupt:
+                print("\n[watch mode exited]")
         return 0
 
     _run_interactive(agent, cfg, session_file, bool(loaded_messages))

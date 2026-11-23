@@ -22,10 +22,11 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .client import Ollama, OllamaError
 from .config import Config
+from .memory import Memory
 from .tools import TOOL_SCHEMAS, ToolContext, ToolError, ToolResult, dispatch
 
 _TAG_RE = re.compile(r"\{(?:[^{}]|\{[^{}]*\})*\}")
@@ -73,7 +74,8 @@ def _schema_params(schema: Mapping[str, Any]) -> str:
 
 
 def build_system_prompt(workspace: str,
-                        use_native_tools: bool = False) -> str:
+                        use_native_tools: bool = False,
+                        memory_context: str = "") -> str:
     """Describe the environment and (for legacy mode) the JSON call format."""
     _proactive_web_rule = (
         "- For web / real-time info: use web_search and fetch_web_page.\n"
@@ -83,6 +85,7 @@ def build_system_prompt(workspace: str,
         "    * you are not confident your knowledge is accurate or up to date;\n"
         "    * the user asks to look something up, browse, or find online information."
     )
+    mem_section = f"\n\n{memory_context}\n" if memory_context else ""
     if use_native_tools:
         return (
             f"You are Ollagent, a smart assistant and autonomous coding agent.\n"
@@ -90,7 +93,8 @@ def build_system_prompt(workspace: str,
             f"the local filesystem and shell.\n\n"
             f"WORKSPACE\n"
             f"The user's project root is: {workspace}\n"
-            f"All file/shell work should happen inside this directory unless asked otherwise.\n\n"
+            f"All file/shell work should happen inside this directory unless asked otherwise."
+            f"{mem_section}\n"
             f"RULES\n"
             f"- For coding tasks: use read_file / list_files / search_files first, then edit or run as needed.\n"
             f"{_proactive_web_rule}\n"
@@ -108,7 +112,8 @@ def build_system_prompt(workspace: str,
         f"the local filesystem and shell.\n\n"
         f"WORKSPACE\n"
         f"The user's project root is: {workspace}\n"
-        f"All file/shell work should happen inside this directory unless asked otherwise.\n\n"
+        f"All file/shell work should happen inside this directory unless asked otherwise."
+        f"{mem_section}\n"
         f"AVAILABLE TOOLS\n"
         f"{tools_desc}\n\n"
         f"PROTOCOL\n"
@@ -131,12 +136,9 @@ def build_system_prompt(workspace: str,
         f"- Output JSON only."
     )
 
-def build_chat_prompt() -> str:
-    """A pure conversational system prompt — no tools, no JSON.
-
-    Used when the user is just chatting / asking questions, so the model
-    answers naturally instead of reaching for tools it doesn't need.
-    """
+def build_chat_prompt(memory_context: str = "") -> str:
+    """A pure conversational system prompt — no tools, no JSON."""
+    mem = f"\n\n{memory_context}" if memory_context else ""
     return (
         "You are Ollagent, a helpful and knowledgeable assistant. "
         "Answer the user conversationally and clearly. You have no tools "
@@ -144,7 +146,7 @@ def build_chat_prompt() -> str:
         "language. Be concise but complete. If the user asks you to write/edit "
         "files, search the web, browse URLs, or run commands, explain what you "
         "would do or remind them they can switch to agent mode (type 'agent') "
-        "to have you execute it directly."
+        f"to have you execute it directly.{mem}"
     )
 
 
@@ -168,12 +170,34 @@ class Agent:
         self.cfg = cfg
         self.llm = Ollama(cfg)
         self.ctx = ToolContext(cfg, workspace=cfg.workspace, cwd=cfg.workspace)
+        # Multi-model routing: fast_model for planning/reflexion/compression
+        if cfg.fast_model:
+            fast_cfg = Config(
+                model=cfg.fast_model,
+                ollama_url=cfg.ollama_url,
+                think=False,
+                num_ctx=min(cfg.num_ctx, 8192),
+            )
+            self.fast_llm = Ollama(fast_cfg)
+        else:
+            self.fast_llm = self.llm
+        # Cross-session memory
+        self.memory = Memory()
+        self.memory.load()
+        # Token usage tracking
+        self.last_tokens: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        self.session_tokens: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
+        self.streamed_this_turn: bool = False
+
         # Use Ollama's native tool calling when the model supports it;
         # otherwise fall back to the prompt-based JSON protocol.
         self.native_tools = "tools" in self.llm.capabilities()
         self.ollama_tools = build_ollama_tools() if self.native_tools else []
         self.sys_prompt = build_system_prompt(
-            cfg.workspace, use_native_tools=self.native_tools)
+            cfg.workspace,
+            use_native_tools=self.native_tools,
+            memory_context=self.memory.get_context_block(),
+        )
         # If True, run() answers conversationally (no tools, no JSON).
         self.chat_mode = cfg.chat
         # The full in-memory conversation (system message stays at index 0).
@@ -194,7 +218,13 @@ class Agent:
         return list(self.messages[1:])
 
     def new(self) -> None:
-        """Drop the conversation but keep the system prompt."""
+        """Drop the conversation but keep the system prompt (refresh memory)."""
+        self.memory.load()
+        self.sys_prompt = build_system_prompt(
+            self.cfg.workspace,
+            use_native_tools=self.native_tools,
+            memory_context=self.memory.get_context_block(),
+        )
         self.messages = [{"role": "system", "content": self.sys_prompt}]
         self.last_answer = ""
         self.last_stopped = False
@@ -251,7 +281,7 @@ class Agent:
             {"role": "user", "content": task},
         ]
         try:
-            reply, _ = self._chat_raw(messages, format_json=False, tools=None)
+            reply, _ = self._chat_raw(messages, format_json=False, tools=None, llm=self.fast_llm)
         except OllamaError:
             return None
         reply = reply.strip()
@@ -406,7 +436,7 @@ class Agent:
             )},
         ]
         try:
-            reply, _ = self._chat_raw(synth_messages, format_json=False, tools=None)
+            reply, _ = self._chat_raw(synth_messages, format_json=False, tools=None, llm=self.fast_llm)
             return reply.strip() or "\n".join(step_results)
         except OllamaError:
             return "\n".join(step_results)
@@ -452,7 +482,81 @@ class Agent:
         self.messages.append({"role": "user", "content": task})
         self.messages.append({"role": "assistant", "content": final})
         self.last_answer = final
+        self.memory.update_from_conversation(self.messages)
+        self.memory.save()
+        self._maybe_compress_history()
         return final
+
+    # -- context compression & reflexion -----------------------------
+    def _maybe_compress_history(self) -> None:
+        """Compress old messages into a concise summary if history exceeds cfg.compress_after."""
+        conv_len = len(self.messages) - 1
+        if conv_len <= getattr(self.cfg, "compress_after", 20):
+            return
+
+        keep_n = max(2, getattr(self.cfg, "compress_keep_recent", 10))
+        cutoff = len(self.messages) - keep_n
+        if cutoff <= 1:
+            return
+
+        to_compress = list(self.messages[1:cutoff])
+        text_lines = []
+        for m in to_compress:
+            role = m.get("role")
+            content = str(m.get("content") or "")[:200]
+            if content.strip():
+                text_lines.append(f"{role}: {content}")
+        history_text = "\n".join(text_lines)
+
+        prompt_msgs: List[Mapping[str, Any]] = [
+            {"role": "system", "content": "You are a concise conversation summarizer."},
+            {"role": "user", "content": (
+                "Summarize this earlier conversation history in 3 concise bullet points "
+                f"or 2 sentences capturing key facts, decisions, and files changed:\n{history_text}\nSummary:"
+            )},
+        ]
+        try:
+            summary, _ = self._chat_raw(
+                prompt_msgs, format_json=False, tools=None, llm=self.fast_llm
+            )
+            summary = summary.strip()
+            if summary:
+                print(f"\n\033[90m[context compressed: {len(to_compress)} messages -> summary]\033[0m")
+                replacement = [
+                    {"role": "user", "content": f"[Earlier conversation summary]:\n{summary}"},
+                    {"role": "assistant", "content": "Understood. I retain the context of our earlier discussion."},
+                ]
+                self.messages = [self.messages[0]] + replacement + list(self.messages[cutoff:])
+        except Exception:
+            pass  # Non-fatal if compression fails
+
+    def _reflexion_check(self, task: str, result: str) -> tuple[bool, str]:
+        """Reflect on whether the result actually completed the task.
+
+        Returns (success: bool, critique: str).
+        """
+        if not getattr(self.cfg, "reflexion", True) or not result.strip():
+            return True, ""
+        check_prompt: List[Mapping[str, Any]] = [
+            {"role": "system", "content": "You are a quality-assurance evaluator for an AI coding assistant."},
+            {"role": "user", "content": (
+                f"User task:\n{task}\n\n"
+                f"Agent outcome/answer:\n{result[:1500]}\n\n"
+                "Did the agent successfully accomplish or answer the task? "
+                "If satisfactory, reply with ONLY: PASS\n"
+                "If it failed, crashed, or missed the requirement, reply with: FAIL: <short reason in 1 sentence>"
+            )},
+        ]
+        try:
+            critique, _ = self._chat_raw(
+                check_prompt, format_json=False, tools=None, llm=self.fast_llm
+            )
+            critique = critique.strip()
+            if critique.startswith("FAIL:"):
+                return False, critique[5:].strip()
+        except Exception:
+            pass
+        return True, ""
 
     # -- public entry point ------------------------------------------
     def run(self, task: str) -> str:
@@ -568,20 +672,62 @@ class Agent:
             # Graceful stop (like Agy/Cline's stop button).
             self.last_stopped = True
             print("\n\033[33m[stop] — task interrupted. "
-                  "Type a new instruction to continue, or \'exit\' to quit.\033[0m")
+                  "Type a new instruction to continue, or 'exit' to quit.\033[0m")
+
+        # Reflexion check if enabled
+        if final and getattr(self.cfg, "reflexion", True) and not self.last_stopped:
+            success, critique = self._reflexion_check(task, final)
+            if not success:
+                print(f"\n\033[33m[reflexion] Self-check flagged an issue: {critique}\033[0m")
+                print("\033[90m[reflexion] Retrying to resolve the issue...\033[0m")
+                self.messages.append({
+                    "role": "user",
+                    "content": f"[Quality check]: The previous result was incomplete or had errors: {critique}. Please fix and complete the task."
+                })
+                try:
+                    for _ in range(min(5, self.cfg.max_iterations)):
+                        retry_reply, retry_tool_calls = self._request(self.messages)
+                        if self.native_tools and retry_tool_calls:
+                            self.messages.append({"role": "assistant", "content": retry_reply, "tool_calls": retry_tool_calls})
+                            stop = self._run_tool_calls(retry_tool_calls)
+                            if stop:
+                                final = stop
+                                break
+                            continue
+                        decision = self._parse(retry_reply, self.messages)
+                        if isinstance(decision, ToolResult):
+                            if decision.conversational or decision.should_stop:
+                                final = decision.text
+                                break
+                        elif retry_reply.strip():
+                            final = retry_reply
+                            self.messages.append({"role": "assistant", "content": retry_reply})
+                            break
+                except (KeyboardInterrupt, OllamaError):
+                    pass
+
         self.last_answer = final
+        self.memory.update_from_conversation(self.messages)
+        self.memory.save()
+        self._maybe_compress_history()
         return final
+
     def _chat_run(self, task: str) -> str:
         """Pure conversational turn: no JSON, no tools, natural reply."""
         self.messages.append({"role": "user", "content": task})
+        mem_block = self.memory.get_context_block()
         # Use conversational prompt for this turn only, preserving self.sys_prompt at index 0.
         chat_messages = [
-            {"role": "system", "content": build_chat_prompt()},
+            {"role": "system", "content": build_chat_prompt(mem_block)},
             *self.messages[1:],
         ]
         try:
+            if getattr(self.cfg, "stream", True):
+                self.streamed_this_turn = True
+                print("\n", end="", flush=True)
             reply, _tool_calls = self._chat_raw(
-                chat_messages, format_json=False, tools=None)
+                chat_messages, format_json=False, tools=None, stream=getattr(self.cfg, "stream", True)
+            )
             reply = reply.strip()
         except KeyboardInterrupt:
             self.last_stopped = True
@@ -592,6 +738,9 @@ class Agent:
             raise
         self.messages.append({"role": "assistant", "content": reply})
         self.last_answer = reply
+        self.memory.update_from_conversation(self.messages)
+        self.memory.save()
+        self._maybe_compress_history()
         return reply
 
     def _run_tool_calls(
@@ -630,6 +779,9 @@ class Agent:
         messages: List[Mapping],
         format_json: bool,
         tools: Optional[List[Mapping[str, Any]]] = None,
+        stream: bool = False,
+        on_token: Optional[Callable[[str], None]] = None,
+        llm: Optional[Ollama] = None,
     ) -> tuple:
         """Call the model, retrying with a larger context on truncated replies.
 
@@ -638,15 +790,29 @@ class Agent:
         and an *empty* content. Shrinking the window makes that worse, so on
         an empty reply we RAISE the window instead (up to a sane cap).
         """
+        active_llm = llm or self.llm
         ctx = self.cfg.num_ctx
         for _ in range(3):
-            reply, tool_calls, done_reason = self.llm.chat(
-                messages,
-                temperature=self.cfg.temperature,
-                num_ctx=ctx,
-                format_json=format_json,
-                tools=tools,
-            )
+            if stream and not format_json:
+                reply, tool_calls, done_reason, token_usage = active_llm.chat_stream(
+                    messages,
+                    temperature=self.cfg.temperature,
+                    num_ctx=ctx,
+                    format_json=format_json,
+                    tools=tools,
+                    on_token=on_token,
+                )
+            else:
+                reply, tool_calls, done_reason, token_usage = active_llm.chat(
+                    messages,
+                    temperature=self.cfg.temperature,
+                    num_ctx=ctx,
+                    format_json=format_json,
+                    tools=tools,
+                )
+            self.last_tokens = token_usage
+            self.session_tokens["prompt_tokens"] += token_usage.get("prompt_tokens", 0)
+            self.session_tokens["completion_tokens"] += token_usage.get("completion_tokens", 0)
             if reply.strip() or tool_calls:
                 return reply, tool_calls
             bigger = min(ctx * 2, 32768)

@@ -56,6 +56,34 @@ class Config:
     plan_step_summary_chars: int = 600
     workspace: str = field(default_factory=os.getcwd)
 
+    # -- Streaming -------------------------------------------------------
+    # Stream tokens to the terminal as they're generated instead of waiting
+    # for the full reply. Much better UX; disable if the model/server
+    # doesn't support it reliably.
+    stream: bool = True
+    # Show prompt/completion token counts after each turn.
+    show_tokens: bool = True
+
+    # -- Context compression ---------------------------------------------
+    # When conversation history exceeds this many messages, the agent
+    # automatically summarizes the oldest half into a compact block to
+    # keep the context window small.
+    compress_after: int = 20   # messages (excluding system prompt)
+    # Minimum number of messages kept verbatim (most recent).
+    compress_keep_recent: int = 10
+
+    # -- Reflexion -------------------------------------------------------
+    # After completing a task, run a self-check ("did I actually succeed?").
+    # If the check returns "no", retry with the failure reason.
+    reflexion: bool = True
+    # Maximum retry attempts when reflexion flags a failure.
+    reflexion_max_retries: int = 2
+
+    # -- Multi-model routing ---------------------------------------------
+    # Separate (usually smaller/faster) model for the planning phase and
+    # simple routing tasks. Leave "" to use the same model for everything.
+    fast_model: str = ""
+
     # -- GPU awareness ---------------------------------------------------
     # Warn before a request when the model cannot fit in VRAM and will
     # therefore run on the CPU (3-4x slower for small models). Disable with
@@ -82,4 +110,6 @@ def from_env() -> Config:
         cfg.keep_alive = os.environ["OLLAGENT_KEEP_ALIVE"]
     if os.environ.get("OLLAGENT_GPU_CHECK", "").lower() in ("0", "false", "no", "off"):
         cfg.gpu_check = False
+    if os.environ.get("OLLAGENT_FAST_MODEL"):
+        cfg.fast_model = os.environ["OLLAGENT_FAST_MODEL"]
     return cfg
