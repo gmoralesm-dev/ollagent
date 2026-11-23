@@ -3,6 +3,20 @@
 Owns the conversation with the model, builds the system prompt describing
 the available tools, parses the model's JSON replies, dispatches tool calls,
 and feeds observations back until the model calls `done`.
+
+Plan-and-Execute
+----------------
+For complex multi-step tasks (auto-detected or always, depending on
+cfg.plan_mode) the agent runs a lightweight two-phase loop:
+
+  Phase 1 — PLAN   : one short call → JSON list of ≤N subtasks
+  Phase 2 — EXECUTE: one agent-loop call per subtask (fresh context +
+                      capped running summary from previous steps)
+  Phase 3 — SYNTH  : one short call to merge all results into one reply
+
+Each executor call uses only: system prompt + subtask + summary so far.
+This keeps context tiny for small-VRAM models and reduces hallucination
+on long multi-step tasks.
 """
 from __future__ import annotations
 
@@ -185,17 +199,284 @@ class Agent:
         self.last_answer = ""
         self.last_stopped = False
 
+    # -- complexity detection & planning ------------------------------
+
+    # Keywords that strongly hint at a multi-step task.
+    _COMPLEX_PATTERNS = re.compile(
+        r"\b(then|after(ward)?|next|finally|step\s*\d|first[\s,]|"
+        r"second[\s,]|third[\s,]|and\s+then|also|additionally|"
+        r"implement|refactor|build|create\s+a|set\s+up|migrate|"
+        r"write\s+(a|the)\s+\w+\s+and|analyze\s+and|compare\s+and|"
+        r"research\s+and|find\s+and|search\s+and|check\s+(if|whether))\b",
+        re.IGNORECASE,
+    )
+
+    def _complexity_score(self, task: str) -> float:
+        """Heuristic complexity score in [0, 1] for a task string.
+
+        A score ≥ 0.5 means the task looks complex enough to benefit from
+        Plan-and-Execute decomposition.
+        """
+        score = 0.0
+        # Length: tasks over 120 chars tend to have multiple requirements.
+        score += min(len(task) / 400, 0.4)
+        # Pattern matches add 0.15 each, capped at 0.4.
+        hits = len(self._COMPLEX_PATTERNS.findall(task))
+        score += min(hits * 0.15, 0.4)
+        # Questions with a single focus are usually not complex.
+        if task.rstrip().endswith("?") and hits == 0:
+            score -= 0.2
+        return max(0.0, min(score, 1.0))
+
+    def _plan(self, task: str) -> Optional[List[str]]:
+        """Ask the model to decompose *task* into a list of subtasks (JSON).
+
+        Returns a list of subtask strings, or None if planning failed
+        (caller should fall back to the standard single-loop run).
+        """
+        planner_prompt = (
+            "You are a task planner. Break the user's request into a numbered "
+            f"list of at most {self.cfg.max_plan_steps} concrete, self-contained "
+            "subtasks that together fully accomplish the goal.\n"
+            "Rules:\n"
+            "- Each subtask must be one clear action.\n"
+            "- Keep each subtask short (≤ 20 words).\n"
+            "- Do NOT include subtasks for things that are already done.\n"
+            "- Reply with ONLY a valid JSON array of strings, nothing else.\n"
+            "Example: [\"Read the existing code\", \"Add the new function\", "
+            "\"Write a test\", \"Run the test\"]"
+        )
+        messages: List[Mapping[str, Any]] = [
+            {"role": "system", "content": planner_prompt},
+            {"role": "user", "content": task},
+        ]
+        try:
+            reply, _ = self._chat_raw(messages, format_json=False, tools=None)
+        except OllamaError:
+            return None
+        reply = reply.strip()
+        # Try to extract a JSON array from the reply.
+        for text in [reply] + re.findall(r"\[.*?\]", reply, re.DOTALL):
+            try:
+                plan = json.loads(text)
+                if (isinstance(plan, list)
+                        and all(isinstance(s, str) for s in plan)
+                        and 1 < len(plan) <= self.cfg.max_plan_steps):
+                    return plan
+            except json.JSONDecodeError:
+                continue
+        return None
+
+    def _execute_step(
+        self, subtask: str, summary_so_far: str, original_task: str
+    ) -> str:
+        """Run one subtask in an isolated mini-agent loop.
+
+        Uses a fresh conversation (not self.messages) so each step gets a
+        small, clean context.  Returns a capped result string.
+        """
+        ctx_note = (
+            f"You are working on step of a larger task.\n"
+            f"ORIGINAL TASK: {original_task}\n"
+            f"PROGRESS SO FAR:\n{summary_so_far or '(none yet)'}\n\n"
+            f"YOUR STEP: {subtask}\n\n"
+            "Complete just this step. When done, give a concise result summary."
+        )
+        step_messages: List[Mapping[str, Any]] = [
+            {"role": "system", "content": self.sys_prompt},
+            {"role": "user", "content": ctx_note},
+        ]
+        final = ""
+        tool_call_counts: Dict[str, int] = {}
+        try:
+            for _ in range(self.cfg.max_iterations):
+                reply, tool_calls = self._chat_raw(
+                    step_messages,
+                    format_json=not self.native_tools,
+                    tools=self.ollama_tools if self.native_tools else None,
+                )
+                if self.native_tools:
+                    if tool_calls:
+                        step_messages.append({
+                            "role": "assistant",
+                            "content": reply,
+                            "tool_calls": tool_calls,
+                        })
+                        for tc in tool_calls:
+                            fn_name = str((tc.get("function") or {}).get("name") or "")
+                            tool_call_counts[fn_name] = tool_call_counts.get(fn_name, 0) + 1
+                            if tool_call_counts[fn_name] > 3:
+                                step_messages.append({
+                                    "role": "tool",
+                                    "tool_name": fn_name,
+                                    "content": (
+                                        "[system] Stop calling tools and summarise "
+                                        "what you found so far for this step."
+                                    ),
+                                })
+                        stop = self._run_tool_calls_into(tool_calls, step_messages)
+                        if stop is not None:
+                            final = stop
+                            break
+                        continue
+                    if reply.strip():
+                        parsed = self._try_parse(reply)
+                        normalized = (_normalize_tool_call(parsed)
+                                      if isinstance(parsed, dict) else None)
+                        if not isinstance(parsed, dict) or (
+                                normalized is None
+                                and not parsed.get("done")
+                                and parsed.get("type") != "answer"
+                                and "answer" not in parsed):
+                            step_messages.append({"role": "assistant", "content": reply})
+                            final = reply
+                            break
+                        reply = json.dumps(normalized or parsed)
+                    else:
+                        continue
+                decision = self._parse(reply, step_messages)
+                if isinstance(decision, ToolResult):
+                    if decision.conversational:
+                        step_messages.append({"role": "assistant", "content": decision.text})
+                        print(f"\n{decision.text}")
+                        final = decision.text
+                        break
+                    step_messages.append({"role": "assistant", "content": reply})
+                    step_messages.append({"role": "user", "content": (
+                        f"[tool observation]\n{decision.text}")})
+                    first = decision.text.splitlines()[0] if decision.text else ""
+                    print(f"\n\033[90m[step] {reply[:200]}\033[0m")
+                    print(f"\033[90m[{first[:120]}]\033[0m")
+                    if decision.should_stop:
+                        final = decision.text
+                        break
+                elif isinstance(decision, str):
+                    step_messages.append({"role": "assistant", "content": reply})
+                    step_messages.append({"role": "user", "content": (
+                        f"[parse error]\n{decision}")})
+        except KeyboardInterrupt:
+            self.last_stopped = True
+            print("\n\033[33m[stop] — step interrupted.\033[0m")
+        except OllamaError as exc:
+            print(f"\033[31m[step error] {exc}\033[0m")
+        # Cap the result so the running summary stays small.
+        return (final or "(no result)")[:self.cfg.plan_step_summary_chars]
+
+    def _run_tool_calls_into(
+        self, tool_calls: List[Mapping], messages: List[Mapping]
+    ) -> Optional[str]:
+        """Like _run_tool_calls but appends observations to the given messages list."""
+        for tc in tool_calls:
+            fn = tc.get("function") or {}
+            name = str(fn.get("name") or "")
+            args = fn.get("arguments")
+            if not isinstance(args, dict):
+                args = {}
+            print(f"\n\033[90m[step] {name}({json.dumps(args)[:150]})\033[0m")
+            try:
+                result = dispatch(self.ctx, name, args)
+            except ToolError as exc:
+                result = ToolResult(f"Tool error: {exc}")
+            first = result.text.splitlines()[0] if result.text else ""
+            print(f"\033[90m[{first[:120]}]\033[0m")
+            messages.append({
+                "role": "tool",
+                "tool_name": name,
+                "content": result.text,
+            })
+            if result.should_stop:
+                return result.text
+        return None
+
+    def _synthesize(self, task: str, step_results: List[str]) -> str:
+        """Merge all step results into one final answer for the user."""
+        numbered = "\n".join(
+            f"Step {i+1}: {r}" for i, r in enumerate(step_results)
+        )
+        synth_messages: List[Mapping[str, Any]] = [
+            {"role": "system", "content": (
+                "You are a helpful assistant. The user asked a question and "
+                "an agent completed it step by step. Synthesize the results "
+                "into one clear, concise answer for the user. Use plain prose."
+            )},
+            {"role": "user", "content": (
+                f"Original request: {task}\n\n"
+                f"Step results:\n{numbered}\n\n"
+                "Please give a final consolidated answer."
+            )},
+        ]
+        try:
+            reply, _ = self._chat_raw(synth_messages, format_json=False, tools=None)
+            return reply.strip() or "\n".join(step_results)
+        except OllamaError:
+            return "\n".join(step_results)
+
+    def plan_and_execute(self, task: str) -> str:
+        """Full Plan-and-Execute cycle for a complex task.
+
+        1. PLAN  — model emits a JSON list of subtasks.
+        2. EXECUTE — each subtask runs in its own fresh mini-loop.
+        3. SYNTHESIZE — results merged into one final reply.
+
+        Returns the final answer string.
+        """
+        print("\033[90m[planner] decomposing task...\033[0m", flush=True)
+        plan = self._plan(task)
+        if not plan:
+            print("\033[33m[planner] could not decompose — running single loop\033[0m")
+            return self._run_single_loop(task)
+        n = len(plan)
+        print(f"\033[90m[planner] {n} step{'s' if n != 1 else ''}:\033[0m")
+        for i, step in enumerate(plan, 1):
+            print(f"\033[90m  {i}. {step}\033[0m")
+
+        step_results: List[str] = []
+        running_summary = ""
+        for i, subtask in enumerate(plan, 1):
+            print(f"\n\033[36m── Step {i}/{n}: {subtask}\033[0m")
+            result = self._execute_step(subtask, running_summary, task)
+            step_results.append(result)
+            # Build running summary (capped per step).
+            entry = f"[Step {i}] {subtask}: {result}"
+            running_summary = (running_summary + "\n" + entry).strip()
+            # Keep overall summary under 2× the per-step cap.
+            cap = self.cfg.plan_step_summary_chars * 2
+            if len(running_summary) > cap:
+                running_summary = "..." + running_summary[-cap:]
+            if self.last_stopped:
+                break
+
+        print("\n\033[90m[planner] synthesizing results...\033[0m", flush=True)
+        final = self._synthesize(task, step_results)
+        # Store into shared conversation for context continuity.
+        self.messages.append({"role": "user", "content": task})
+        self.messages.append({"role": "assistant", "content": final})
+        self.last_answer = final
+        return final
+
     # -- public entry point ------------------------------------------
     def run(self, task: str) -> str:
         """Run the loop for one task and return the final answer string.
 
-        If `chat_mode` is on, this is a plain conversational turn (no tools)
-        instead of the agent tool-loop. The conversation accumulates on
-        `self.messages` so you can resume with another `run()` call.
-        Press Ctrl+C (`KeyboardInterrupt`) to stop the current turn.
+        Routing:
+        - chat_mode=True → plain conversational turn (no tools, no JSON).
+        - plan_mode="always" or ("auto" and task looks complex) → Plan-and-Execute.
+        - otherwise → classic single-loop agent run.
+
+        The conversation accumulates on `self.messages` so the user can
+        follow up naturally after any mode.  Ctrl+C interrupts the turn.
         """
         if self.chat_mode:
             return self._chat_run(task)
+        pm = getattr(self.cfg, "plan_mode", "auto")
+        if pm == "always" or (
+            pm == "auto" and self._complexity_score(task) >= 0.5
+        ):
+            return self.plan_and_execute(task)
+        return self._run_single_loop(task)
+
+    def _run_single_loop(self, task: str) -> str:
+        """Classic single-loop agent run (the original run() body)."""
         if self.messages and self.messages[0].get("role") == "system":
             self.messages[0] = {"role": "system", "content": self.sys_prompt}
         self.messages.append({"role": "user", "content": task})

@@ -82,6 +82,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keepalive", default=None, metavar="DURATION",
                    help="Keep the model loaded between runs (e.g. 30m, or -1 "
                         "for forever). Default: the server's own setting.")
+    p.add_argument("--plan", choices=["auto", "always", "off"], default=None,
+                   help="Task decomposition mode. 'auto' (default): split complex "
+                        "tasks into subtasks automatically. 'always': always plan. "
+                        "'off': classic single-loop behaviour.")
     return p
 
 
@@ -168,6 +172,8 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> None:
         cfg.gpu_check = False
     if args.keepalive:
         cfg.keep_alive = args.keepalive
+    if args.plan:
+        cfg.plan_mode = args.plan
 # -- session persistence ------------------------------------------------
 
 def _session_looks_stale(messages: list) -> bool:
@@ -302,8 +308,23 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             print("  chat / /chat    switch to chat mode (conversational only, no tools)")
             print("  auto / /auto    same as agent — alias")
             print("  auto / /auto    switch to auto mode (auto-routes tasks vs questions)")
+            print("  plan            enable Plan-and-Execute (auto-decompose complex tasks)")
+            print("  plan always     always decompose every task into subtasks")
+            print("  plan off        disable planning (classic single-loop)")
             print("  new             clear conversation history and start fresh")
             print("  exit / quit / q save session and exit")
+            continue
+        if low in ("plan", "/plan", "plan auto"):
+            cfg.plan_mode = "auto"
+            print("Plan mode: auto — complex tasks will be decomposed automatically.")
+            continue
+        if low in ("plan always", "/plan always"):
+            cfg.plan_mode = "always"
+            print("Plan mode: always — every task will be decomposed into subtasks.")
+            continue
+        if low in ("plan off", "/plan off", "noplan", "/noplan"):
+            cfg.plan_mode = "off"
+            print("Plan mode: off — classic single agent loop, no decomposition.")
             continue
 
         # Route: only use pure chat (no tools) when explicitly forced with --chat or

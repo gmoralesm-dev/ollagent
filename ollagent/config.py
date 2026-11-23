@@ -44,6 +44,16 @@ class Config:
     sandbox: bool = True
     # Force purely conversational mode (no tools) even for tasks.
     chat: bool = False
+    # Plan-and-Execute mode:
+    #   "auto"  — auto-detect complex tasks and decompose them (default)
+    #   "always" — always decompose every task
+    #   "off"   — never decompose (classic single-loop behaviour)
+    plan_mode: str = "auto"
+    # Maximum subtasks the planner may emit.
+    max_plan_steps: int = 8
+    # Character budget per step result kept in the running summary.
+    # Keeps context tiny for each executor call.
+    plan_step_summary_chars: int = 600
     workspace: str = field(default_factory=os.getcwd)
 
     # -- GPU awareness ---------------------------------------------------
