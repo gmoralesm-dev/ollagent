@@ -28,8 +28,40 @@ from .client import Ollama, OllamaError
 from .config import Config
 from .memory import Memory
 from .tools import TOOL_SCHEMAS, ToolContext, ToolError, ToolResult, dispatch
+from .ui import Status
 
 _TAG_RE = re.compile(r"\{(?:[^{}]|\{[^{}]*\})*\}")
+
+
+def _format_tool_activity(name: str, args: dict) -> tuple[str, str]:
+    """Format user-facing start description and completion description for tools."""
+    if name == "read_file":
+        p = str(args.get("path") or "")
+        return f"Reading {p}", f"Read {p}"
+    elif name == "write_file":
+        p = str(args.get("path") or "")
+        return f"Writing {p}", f"Wrote {p}"
+    elif name == "edit_file":
+        p = str(args.get("path") or "")
+        return f"Editing {p}", f"Updated {p}"
+    elif name == "web_search":
+        q = str(args.get("query") or "")
+        return f"Searching web: {q}", f"Searched web: {q}"
+    elif name == "fetch_web_page":
+        u = str(args.get("url") or "")
+        return f"Fetching web page: {u}", f"Fetched {u}"
+    elif name == "run_command":
+        cmd = str(args.get("command") or "")[:50]
+        return f"Running command: {cmd}", f"Completed command: {cmd}"
+    elif name == "list_files":
+        p = str(args.get("path") or ".")
+        return f"Listing files in {p}", f"Listed files in {p}"
+    elif name == "search_files":
+        pat = str(args.get("pattern") or "")
+        return f"Searching files for \"{pat}\"", f"Searched files for \"{pat}\""
+    elif name == "done":
+        return "Finalizing answer", "Done"
+    return f"Running {name}", f"Completed {name}"
 
 
 def _unwrap_arg(value: Any) -> Any:
@@ -418,13 +450,14 @@ class Agent:
             args = fn.get("arguments")
             if not isinstance(args, dict):
                 args = {}
-            print(f"\n\033[90m[step] {name}({json.dumps(args)[:150]})\033[0m")
+            start_desc, done_desc = _format_tool_activity(name, args)
+            tool_status = Status(start_desc).start()
             try:
                 result = dispatch(self.ctx, name, args)
+                tool_status.stop(done_desc, success=True)
             except ToolError as exc:
                 result = ToolResult(f"Tool error: {exc}")
-            first = result.text.splitlines()[0] if result.text else ""
-            print(f"\033[90m[{first[:120]}]\033[0m")
+                tool_status.stop(f"Tool error: {exc}", success=False)
             messages.append({
                 "role": "tool",
                 "tool_name": name,
@@ -602,10 +635,19 @@ class Agent:
         self.messages.append({"role": "user", "content": task})
         final = ""
         tool_call_counts: Dict[str, int] = {}  # guard against infinite tool loops
-        print("\033[90m[thinking...]\033[0m", end="", flush=True)
         try:
             for _ in range(self.cfg.max_iterations):
-                reply, tool_calls = self._request(self.messages)
+                status = Status("Thinking").start()
+
+                def _on_tok(token: str):
+                    if status.running:
+                        status.stop()
+                    print(token, end="", flush=True)
+
+                try:
+                    reply, tool_calls = self._request(self.messages, on_token=_on_tok)
+                finally:
+                    status.stop()
                 if self.native_tools:
                     if tool_calls:
                         self.messages.append({
@@ -737,21 +779,36 @@ class Agent:
             {"role": "system", "content": build_chat_prompt(mem_block)},
             *self.messages[1:],
         ]
+        status = Status("Thinking").start()
+
+        def _on_chat_token(token: str):
+            if status.running:
+                status.stop()
+            print(token, end="", flush=True)
+
         try:
             if getattr(self.cfg, "stream", True):
                 self.streamed_this_turn = True
-                print("\n", end="", flush=True)
             reply, _tool_calls = self._chat_raw(
-                chat_messages, format_json=False, tools=None, stream=getattr(self.cfg, "stream", True)
+                chat_messages,
+                format_json=False,
+                tools=None,
+                stream=getattr(self.cfg, "stream", True),
+                on_token=_on_chat_token,
             )
             reply = reply.strip()
         except KeyboardInterrupt:
             self.last_stopped = True
+            status.stop("Interrupted", success=False)
             print("\n\033[33m[stop] — interrupted.\033[0m")
             self.last_answer = ""
             return ""
         except OllamaError as exc:
+            status.stop("Error", success=False)
             raise
+        finally:
+            status.stop()
+
         self.messages.append({"role": "assistant", "content": reply})
         self.last_answer = reply
         self.memory.update_from_conversation(self.messages)
@@ -773,13 +830,14 @@ class Agent:
             args = fn.get("arguments")
             if not isinstance(args, dict):
                 args = {}
-            print(f"\n\033[90m[agent] {name}({json.dumps(args)[:150]})\033[0m")
+            start_desc, done_desc = _format_tool_activity(name, args)
+            tool_status = Status(start_desc).start()
             try:
                 result = dispatch(self.ctx, name, args)
+                tool_status.stop(done_desc, success=True)
             except ToolError as exc:
                 result = ToolResult(f"Tool error: {exc}")
-            first = result.text.splitlines()[0] if result.text else ""
-            print(f"\033[90m[{first[:120]}]\033[0m")
+                tool_status.stop(f"Tool error: {exc}", success=False)
             self.messages.append({
                 "role": "tool",
                 "tool_name": name,
@@ -847,10 +905,23 @@ class Agent:
             "    --think off (default) or use a non-reasoning model."
         )
 
-    def _request(self, messages: List[Mapping]) -> tuple:
+    def _request(
+        self,
+        messages: List[Mapping],
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> tuple:
         try:
             tools = self.ollama_tools if self.native_tools else None
-            return self._chat_raw(messages, format_json=not self.native_tools, tools=tools)
+            stream = getattr(self.cfg, "stream", True) and self.native_tools
+            if stream:
+                self.streamed_this_turn = True
+            return self._chat_raw(
+                messages,
+                format_json=not self.native_tools,
+                tools=tools,
+                stream=stream,
+                on_token=on_token,
+            )
         except OllamaError as exc:
             print(f"\033[31m[network error] {exc}\033[0m")
             raise

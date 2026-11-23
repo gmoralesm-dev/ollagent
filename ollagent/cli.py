@@ -123,6 +123,34 @@ _QUESTION_HINTS = (
 )
 
 
+def _is_casual_greeting(text: str) -> bool:
+    """Detect if input is a simple conversational greeting or pleasantry."""
+    t = text.strip().lower()
+    cleaned = re.sub(r"[^\w\s]", "", t).strip()
+    if not cleaned:
+        return False
+    common_phrases = {
+        "hi", "hello", "hey", "how are you", "how are u", "how r u",
+        "hows it going", "good morning", "good evening", "good afternoon",
+        "thanks", "thank you", "thx", "who are you", "what can you do",
+        "sup", "yo", "hi there", "hello there", "hi how are you",
+        "hi how are u", "hello how are you", "hello how are u", "hey how are you",
+        "hey how are u", "hey hows it going", "how are you doing", "how are you doing today"
+    }
+    if cleaned in common_phrases:
+        return True
+    parts = cleaned.split()
+    if len(parts) <= 6:
+        greeting_words = {
+            "hi", "hello", "hey", "there", "good", "morning", "evening",
+            "afternoon", "how", "are", "you", "u", "r", "doing", "today",
+            "going", "hows"
+        }
+        if all(w in greeting_words for w in parts):
+            return True
+    return False
+
+
 def _looks_like_question(text: str) -> bool:
     """Heuristic: is this message a casual question rather than a task?"""
     t = text.strip().lower()
@@ -453,10 +481,12 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                 print(f"'{fk}' was not found in memory.")
             continue
 
-        # Route: only use pure chat (no tools) when explicitly forced with --chat or
-        # the `chat` command. Otherwise ALWAYS use the agent loop so the model can
-        # decide to call web_search / fetch_web_page even on plain questions.
-        agent.chat_mode = cfg.chat
+        # Route: casual greetings bypass tool schemas for instant sub-second reply;
+        # otherwise use chat only when explicitly forced with --chat or the `chat` command.
+        if not cfg.chat and _is_casual_greeting(task):
+            agent.chat_mode = True
+        else:
+            agent.chat_mode = cfg.chat
 
         try:
             final = agent.run(task)
@@ -571,9 +601,11 @@ def main(argv=None) -> int:
 
     if args.task:
         task = " ".join(args.task)
-        # Only use pure chat when explicitly forced with --chat.
-        # Otherwise run the agent loop so the model can decide to search the web.
-        agent.chat_mode = cfg.chat
+        # Casual greetings bypass tool schemas for instant response
+        if not cfg.chat and _is_casual_greeting(task):
+            agent.chat_mode = True
+        else:
+            agent.chat_mode = cfg.chat
         print(f"\033[90m[task] {task}\033[0m")
         try:
             final = agent.run(task)
