@@ -326,7 +326,8 @@ def _save_session(path: str, cfg: Config, messages) -> None:
         print(f"\033[31m[could not save session: {exc}]\033[0m")
 
 
-def _banner(cfg: Config, session_file: str, resumed: bool) -> None:
+def _banner(cfg: Config, session_file: str, resumed: bool,
+            llm: Optional[Ollama] = None) -> None:
     print("=" * 58)
     print(" Ollagent — local terminal agent for Ollama")
     print("=" * 58)
@@ -339,8 +340,27 @@ def _banner(cfg: Config, session_file: str, resumed: bool) -> None:
     gpus = gpu.probe_gpus()
     if gpus:
         g = gpus[0]
-        print(f" gpu       : {g.name} ({g.free_mb / 1024:.1f} GB free "
-              f"of {g.total_mb / 1024:.1f} GB)")
+        resident = None
+        if llm:
+            for m in gpu.loaded_models(llm):
+                if m.name == cfg.model or m.name.startswith(cfg.model + ":"):
+                    resident = m
+                    break
+        if resident:
+            pct_str = f"{resident.offload_pct:.0f}% GPU"
+            vram_gb = resident.size_vram / (1024**3)
+            print(f" gpu       : {g.name} ({pct_str} — {vram_gb:.1f} GB in VRAM, {g.free_mb / 1024:.1f} GB free)")
+        else:
+            usable = gpu.usable_vram_mb(gpus, cfg.reserve_vram_mb)
+            size = gpu._download_size(llm, cfg.model) if llm else 0
+            verdict, _ = gpu.fit_verdict(gpu.predict_resident_mb(size), usable)
+            if verdict in ("gpu", "tight") and not gpu.is_vision_model(cfg.model):
+                status_note = "ready for 100% GPU offload (loads on 1st prompt)"
+            elif gpu.is_vision_model(cfg.model):
+                status_note = "vision model: Vulkan forces CPU"
+            else:
+                status_note = "too large for VRAM: runs on CPU"
+            print(f" gpu       : {g.name} ({g.free_mb / 1024:.1f} GB free — {status_note})")
     else:
         print(" gpu       : none detected (inference runs on the CPU)")
     print(f" approve   : {'auto (--yolo)' if cfg.auto_approve else 'prompted'}")
@@ -351,7 +371,7 @@ def _banner(cfg: Config, session_file: str, resumed: bool) -> None:
 
 def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                      resumed: bool) -> None:
-    _banner(cfg, session_file, resumed)
+    _banner(cfg, session_file, resumed, llm=agent.llm)
     while True:
         try:
             task = input("\n\033[1mollagent> \033[0m").strip()
