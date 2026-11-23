@@ -152,7 +152,7 @@ def build_system_prompt(workspace: str,
         f"Respond with EXACTLY ONE valid JSON object — no markdown, no prose outside JSON.\n"
         f"Two allowed shapes:\n\n"
         f'1) Direct answer (no tool needed):\n'
-        f'   {{"type": "answer", "text": "<your natural-language reply>"}}\n\n'
+        f'   {{"type": "answer", "text": "Hello! How can I help you today?"}}\n\n'
         f'2) Tool call:\n'
         f'   {{"tool": "<tool_name>", "arguments": {{...}}}}\n'
         f'   Keep calling tools until done, then end with:\n'
@@ -268,6 +268,13 @@ class Agent:
             self.llm.unload_model(old_model)
         self.cfg.model = model_name
         self.llm = Ollama(self.cfg)
+        from . import gpu
+        fitted = gpu.suggest_ctx(self.cfg, self.llm, model_name)
+        if fitted:
+            self.cfg.num_ctx = fitted
+            self.llm = Ollama(self.cfg)
+        if not self.cfg.fast_model:
+            self.fast_llm = self.llm
         self.native_tools = "tools" in self.llm.capabilities()
         self.ollama_tools = build_ollama_tools() if self.native_tools else []
         self.sys_prompt = build_system_prompt(
@@ -705,7 +712,6 @@ class Agent:
                         # A plain conversational reply — no tool ran.
                         self.messages.append({"role": "assistant",
                                               "content": decision.text})
-                        print(f"\n{decision.text}")
                         final = decision.text
                         break
                     self.messages.append({"role": "assistant", "content": reply})
@@ -735,8 +741,8 @@ class Agent:
             print("\n\033[33m[stop] — task interrupted. "
                   "Type a new instruction to continue, or 'exit' to quit.\033[0m")
 
-        # Reflexion check if enabled
-        if final and getattr(self.cfg, "reflexion", True) and not self.last_stopped:
+        # Reflexion check only if explicitly enabled AND actual tools were executed during this task
+        if final and getattr(self.cfg, "reflexion", False) and tool_call_counts and not self.last_stopped:
             success, critique = self._reflexion_check(task, final)
             if not success:
                 print(f"\n\033[33m[reflexion] Self-check flagged an issue: {critique}\033[0m")
@@ -947,7 +953,11 @@ class Agent:
         if obj.get("type") == "answer" or ("answer" in obj and "tool" not in obj):
             # A plain conversational reply — no tool ran.
             text = str(obj.get("text") or obj.get("answer") or "").strip()
-            if text:
+            if text and text.lower() not in (
+                "<your natural-language reply>",
+                "<your natural-language reply here>",
+                "your natural-language reply",
+            ):
                 return ToolResult(text, should_stop=True, conversational=True)
             # Fall through to tool handling if empty.
 

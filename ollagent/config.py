@@ -74,8 +74,9 @@ class Config:
 
     # -- Reflexion -------------------------------------------------------
     # After completing a task, run a self-check ("did I actually succeed?").
-    # If the check returns "no", retry with the failure reason.
-    reflexion: bool = True
+    # Off by default on local hardware to prevent double-latency on every turn.
+    # Enable with --reflexion or 'reflexion on' in interactive mode.
+    reflexion: bool = False
     # Maximum retry attempts when reflexion flags a failure.
     reflexion_max_retries: int = 2
 

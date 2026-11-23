@@ -151,6 +151,36 @@ def _is_casual_greeting(text: str) -> bool:
     return False
 
 
+def _is_conversational(text: str) -> bool:
+    """Return True if text is chit-chat, greeting, roleplay, persona, or a general question."""
+    if _is_casual_greeting(text):
+        return True
+    t = text.strip().lower()
+    cleaned = re.sub(r"[^\w\s]", " ", t)
+    words = set(cleaned.split())
+    # Action verbs definitely mean an agent/coding/shell task
+    has_action = any(
+        w in _ACTION_HINTS or any(w.startswith(h) for h in _ACTION_HINTS if len(h) >= 4)
+        for w in words
+    )
+    if has_action:
+        return False
+    # Roleplay / persona / conversational phrases
+    roleplay_hints = {
+        "roleplay", "pretend", "persona", "character", "simulate",
+        "samantha", "girl", "boy", "friend", "girlfriend", "boyfriend",
+    }
+    if any(h in words for h in roleplay_hints):
+        return True
+    if any(phrase in t for phrase in (
+        "role play", "act as", "pretend to", "pretend you", "ur name",
+        "your name", "you are a", "you're a", "talk to me", "wanna chat",
+        "lets chat", "let's chat"
+    )):
+        return True
+    return _looks_like_question(text)
+
+
 def _looks_like_question(text: str) -> bool:
     """Heuristic: is this message a casual question rather than a task?"""
     t = text.strip().lower()
@@ -496,9 +526,16 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                 print(f"'{fk}' was not found in memory.")
             continue
 
-        # Route: casual greetings bypass tool schemas for instant sub-second reply;
-        # otherwise use chat only when explicitly forced with --chat or the `chat` command.
-        if not cfg.chat and _is_casual_greeting(task):
+        # Route: conversational prompts, greetings, questions, or roleplay bypass
+        # heavy tool schemas for instant streaming replies.
+        # Also, if the model has NO native tool support and the user hasn't specified
+        # an action verb, route to conversational mode so it replies naturally.
+        words_in_task = set(re.findall(r"\b\w+\b", task.lower()))
+        is_chat_turn = (
+            _is_conversational(task)
+            or (not agent.native_tools and not any(w in _ACTION_HINTS for w in words_in_task))
+        )
+        if not cfg.chat and is_chat_turn:
             agent.chat_mode = True
         else:
             agent.chat_mode = cfg.chat
