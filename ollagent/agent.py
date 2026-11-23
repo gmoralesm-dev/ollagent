@@ -76,6 +76,8 @@ RULES
   just answer directly in plain text.
 - To inspect code first use read_file / list_files / search_files, then edit or
   run commands as needed.
+- Use web_search and fetch_web_page when you need online documentation, internet search,
+  or external information to complete a task.
 - Prefer edit_file over write_file for small changes.
 - If a tool reports an error, read the error, adapt, and retry.
 - Verify your work (run builds/tests) before claiming completion. Be concise."""
@@ -112,6 +114,8 @@ RULES
   just to be helpful — call one only when you truly need the environment.
 - To inspect code first use read_file / list_files / search_files, then edit or
   run commands as needed.
+- Use web_search and fetch_web_page when you need online documentation, internet search,
+  or external information to complete a task.
 - Prefer edit_file with an exact old_string over write_file for small changes.
 - If a tool reports an error, read the error, adapt, and retry.
 - Run commands (builds/tests) to verify your work and feed output back.
@@ -129,9 +133,10 @@ def build_chat_prompt() -> str:
         "You are Ollagent, a helpful and knowledgeable assistant. "
         "Answer the user conversationally and clearly. You have no tools "
         "and no filesystem access in this mode, so reply in plain natural "
-        "language. Be concise but complete. If the user starts asking you "
-        "to write/edit files or run commands, just say that a coding task "
-        "was detected and they should switch modes."
+        "language. Be concise but complete. If the user asks you to write/edit "
+        "files, search the web, browse URLs, or run commands, explain what you "
+        "would do or remind them they can switch to agent mode (type 'agent') "
+        "to have you execute it directly."
     )
 
 
@@ -197,6 +202,8 @@ class Agent:
         """
         if self.chat_mode:
             return self._chat_run(task)
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0] = {"role": "system", "content": self.sys_prompt}
         self.messages.append({"role": "user", "content": task})
         final = ""
         try:
@@ -269,13 +276,15 @@ class Agent:
 
     def _chat_run(self, task: str) -> str:
         """Pure conversational turn: no JSON, no tools, natural reply."""
-        # Swap the system prompt for the conversational (no-tools) one.
-        if self.messages and self.messages[0].get("role") == "system":
-            self.messages[0] = {"role": "system", "content": build_chat_prompt()}
         self.messages.append({"role": "user", "content": task})
+        # Use conversational prompt for this turn only, preserving self.sys_prompt at index 0.
+        chat_messages = [
+            {"role": "system", "content": build_chat_prompt()},
+            *self.messages[1:],
+        ]
         try:
             reply, _tool_calls = self._chat_raw(
-                self.messages, format_json=False)
+                chat_messages, format_json=False, tools=None)
             reply = reply.strip()
         except KeyboardInterrupt:
             self.last_stopped = True
@@ -319,7 +328,12 @@ class Agent:
         return None
 
     # -- ollama interaction ------------------------------------------
-    def _chat_raw(self, messages: List[Mapping], format_json: bool) -> tuple:
+    def _chat_raw(
+        self,
+        messages: List[Mapping],
+        format_json: bool,
+        tools: Optional[List[Mapping[str, Any]]] = None,
+    ) -> tuple:
         """Call the model, retrying with a larger context on truncated replies.
 
         Small local models (especially reasoning ones like qwen3.5) can spend
@@ -334,7 +348,7 @@ class Agent:
                 temperature=self.cfg.temperature,
                 num_ctx=ctx,
                 format_json=format_json,
-                tools=self.ollama_tools or None,
+                tools=tools,
             )
             if reply.strip() or tool_calls:
                 return reply, tool_calls
@@ -356,7 +370,8 @@ class Agent:
 
     def _request(self, messages: List[Mapping]) -> tuple:
         try:
-            return self._chat_raw(messages, format_json=not self.native_tools)
+            tools = self.ollama_tools if self.native_tools else None
+            return self._chat_raw(messages, format_json=not self.native_tools, tools=tools)
         except OllamaError as exc:
             print(f"\033[31m[network error] {exc}\033[0m")
             raise

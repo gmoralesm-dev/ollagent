@@ -36,7 +36,7 @@ It also knows when **not** to use tools — casual questions get plain conversat
 
 | | |
 |---|---|
-| 🔧 **7 built-in tools** | `read_file` · `write_file` · `edit_file` · `list_files` · `search_files` · `run_command` · `done` |
+| 🔧 **9 built-in tools** | `read_file` · `write_file` · `edit_file` · `list_files` · `search_files` · `web_search` · `fetch_web_page` · `run_command` · `done` |
 | 💬 **Chat + agent modes** | questions answered conversationally; tasks drive the tool loop |
 | ⏹️ **Stop anytime** | `Ctrl+C` halts mid-task cleanly — no broken state |
 | 💾 **Resumable sessions** | conversation auto-saves; pick it back up later |

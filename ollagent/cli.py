@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 
 from . import __version__
@@ -87,9 +88,12 @@ def _build_parser() -> argparse.ArgumentParser:
 # Common coding/tool-requiring verbs. If any appear, treat as a task even if
 # it happens to end in '?'. Keeps chat auto-detection conservative.
 _ACTION_HINTS = (
-    "create", "write", "make", "build", "fix", "repair", "edit", "read",
+    "create", "creat", "write", "make", "build", "fix", "repair", "edit", "read",
     "search", "find", "run", "delete", "remove", "add", "install", "test",
     "refactor", "update", "change", "generate", "list", "show", "check",
+    "execute", "save", "implement", "mkdir", "touch",
+    "compile", "download", "clone", "commit", "patch", "modify",
+    "browse", "google", "web", "internet", "fetch", "lookup", "online", "url",
 )
 
 _QUESTION_HINTS = (
@@ -105,7 +109,12 @@ def _looks_like_question(text: str) -> bool:
     if not t:
         return False
     # Explicit action words → treat as a coding task (even if phrased as a Q).
-    if any(h in t for h in _ACTION_HINTS):
+    words = set(re.findall(r"\b\w+\b", t))
+    has_action = any(
+        w in _ACTION_HINTS or any(w.startswith(h) for h in _ACTION_HINTS if len(h) >= 4)
+        for w in words
+    )
+    if has_action:
         return False
     # Starts with a question word, or ends with a '?'.
     if t.endswith("?"):
@@ -216,7 +225,7 @@ def _banner(cfg: Config, session_file: str, resumed: bool) -> None:
         print(" gpu       : none detected (inference runs on the CPU)")
     print(f" approve   : {'auto (--yolo)' if cfg.auto_approve else 'prompted'}")
     print(" Ctrl+C stops the current task; 'exit' quits & saves for later.")
-    print(" Type a task, then Enter. 'new' clears the conversation.")
+    print(" Type a task, then Enter. 'agent' (tools on), 'chat' (tools off), 'auto', 'new'.")
     print()
 
 
@@ -240,6 +249,28 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
         if low == "new":
             agent.new()
             print("Fresh conversation started.")
+            continue
+        if low in ("chat", "/chat"):
+            cfg.chat = True
+            agent.chat_mode = True
+            print("Switched to chat mode (conversational, no tools).")
+            continue
+        if low in ("agent", "/agent", "task", "/task"):
+            cfg.chat = False
+            agent.chat_mode = False
+            print("Switched to agent mode (tools enabled: read/write files, run commands).")
+            continue
+        if low in ("auto", "/auto"):
+            cfg.chat = False
+            print("Switched to auto mode (questions are chat, tasks use tools).")
+            continue
+        if low in ("help", "/help", "?"):
+            print("Commands:")
+            print("  agent / /agent  switch to agent mode (tools enabled)")
+            print("  chat / /chat    switch to chat mode (conversational, no tools)")
+            print("  auto / /auto    switch to auto mode (auto-routes tasks vs questions)")
+            print("  new             clear conversation history and start fresh")
+            print("  exit / quit / q save session and exit")
             continue
 
         # Auto-route: casual questions → chat (no tools), else agent mode.

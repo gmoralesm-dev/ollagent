@@ -15,14 +15,14 @@ REQUIREMENTS
 QUICK START
 -----------
   # one-shot task (agent mode — can read/edit files, run commands)
-  python3 -m ollagent --model qwen2.5-coder:7b --ctx 4096 \
+  python3 -m ollagent --model qwen2.5-coder:3b --ctx 4096 \
       "create hello.py that prints hello world, then run it to verify"
 
   # just asking a question (chat mode, no tools — auto-detected)
   python3 -m ollagent --model qwen2.5-coder:7b "what is a script?"
 
   # interactive session
-  python3 -m ollagent --model qwen2.5-coder:7b
+  python3 -m ollagent --model qwen2.5-coder:3b
 
   # list models on the server
   python3 -m ollagent --list-models
@@ -41,7 +41,7 @@ THE TOOL LOOP (agent mode)
 The model proposes a tool call, ollagent executes it, feeds the output
 back, and repeats until the model calls `done`:
   read_file / write_file / edit_file / list_files / search_files /
-  run_command / done
+  web_search / fetch_web_page / run_command / done
 
 Models with Ollama native tool-calling support (check with
 `ollama show <model>` -> capabilities) use native function calling.

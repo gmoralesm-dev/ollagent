@@ -6,10 +6,14 @@ text observations back to the model.
 """
 from __future__ import annotations
 
+import html
 import os
 import re
 import shutil
 import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
 from typing import Any, Callable, Dict, List
 
 from .config import Config
@@ -79,6 +83,30 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
                 "file_pattern": {"type": "string", "description": "Optional glob, e.g. '*.py'."},
             },
             "required": ["pattern"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": "Search the web for up-to-date information, documentation, news, or answers. Returns top titles, URLs, and summaries.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query."},
+                "max_results": {"type": "integer", "description": "Number of results (default 5, max 10)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "fetch_web_page",
+        "description": "Fetch and read the content of a web page URL. Returns clean extracted text.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Web page URL (e.g. https://example.com)."},
+                "max_chars": {"type": "integer", "description": "Maximum characters to return (default 4000)."},
+            },
+            "required": ["url"],
         },
     },
     {
@@ -343,6 +371,113 @@ def _search_files(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     return ToolResult("Matches:\n" + "\n".join(matches))
 
 
+def _web_search(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    query = str(args.get("query", "")).strip()
+    if not query:
+        raise ToolError("web_search requires a non-empty query.")
+    max_results = int(args.get("max_results") or 5)
+    max_results = max(1, min(max_results, 10))
+
+    url_lite = "https://lite.duckduckgo.com/lite/"
+    data = urllib.parse.urlencode({"q": query}).encode("utf-8")
+    req = urllib.request.Request(
+        url_lite,
+        data=data,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content = resp.read().decode("utf-8", errors="replace")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        return ToolResult(f"Web search error: {exc}. Verify internet connection.")
+
+    link_pat = re.compile(
+        r"<a[^>]+href=[\x27\"]([^\x27\"]+)[\x27\"][^>]*class=[\x27\"]result-link[\x27\"][^>]*>(.*?)</a>",
+        re.DOTALL,
+    )
+    snip_pat = re.compile(
+        r"<td[^>]*class=[\x27\"]result-snippet[\x27\"][^>]*>(.*?)</td>",
+        re.DOTALL,
+    )
+
+    links = link_pat.findall(content)
+    snips = snip_pat.findall(content)
+
+    if not links and not snips:
+        return ToolResult(f"No web search results found for: {query}")
+
+    rows = []
+    limit = min(len(links), len(snips), max_results)
+    for i in range(limit):
+        raw_url, raw_title = links[i]
+        clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title).strip())
+        raw_snip = snips[i]
+        clean_snip = html.unescape(re.sub(r"<[^>]+>", "", raw_snip).strip())
+        rows.append(f"{i + 1}. {clean_title}\n   URL: {raw_url}\n   Snippet: {clean_snip}")
+
+    if not rows and links:
+        for i, (raw_url, raw_title) in enumerate(links[:max_results], 1):
+            clean_title = html.unescape(re.sub(r"<[^>]+>", "", raw_title).strip())
+            rows.append(f"{i}. {clean_title}\n   URL: {raw_url}")
+
+    out = f"Web search results for '{query}':\n\n" + "\n\n".join(rows)
+    return ToolResult(out[:6000])
+
+
+def _fetch_web_page(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    url = str(args.get("url", "")).strip()
+    if not url:
+        raise ToolError("fetch_web_page requires a URL.")
+    if not (url.startswith("http://") or url.startswith("https://")):
+        url = "https://" + url
+
+    max_chars = int(args.get("max_chars") or 4000)
+    max_chars = max(500, min(max_chars, 12000))
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content_type = resp.headers.get("Content-Type", "")
+            raw = resp.read(250_000)
+            m = re.search(r"charset=([a-zA-Z0-9_-]+)", content_type)
+            encoding = m.group(1) if m else "utf-8"
+            try:
+                text = raw.decode(encoding, errors="replace")
+            except LookupError:
+                text = raw.decode("utf-8", errors="replace")
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError) as exc:
+        return ToolResult(f"Could not fetch {url}: {exc}")
+
+    if "text/plain" in content_type or "application/json" in content_type:
+        clean = text.strip()
+    else:
+        text = re.sub(r"(?is)<(script|style|nav|header|footer|svg|noscript)[^>]*>.*?</\1>", " ", text)
+        text = re.sub(r"(?i)<(br|p|h[1-6]|li|div)[^>]*>", "\n", text)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = html.unescape(text)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.splitlines()]
+        clean = "\n".join(l for l in lines if l)
+
+    if not clean:
+        return ToolResult(f"Page at {url} returned empty content.")
+
+    if len(clean) > max_chars:
+        clean = clean[:max_chars] + f"\n... [truncated; total {len(clean)} characters]"
+
+    return ToolResult(f"--- Content from {url} ---\n{clean}")
+
+
 def _run_command(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     command = str(args.get("command", ""))
     if not command.strip():
@@ -387,6 +522,8 @@ TOOLS: Dict[str, Callable[[ToolContext, Dict[str, Any]], ToolResult]] = {
     "edit_file": _edit_file,
     "list_files": _list_files,
     "search_files": _search_files,
+    "web_search": _web_search,
+    "fetch_web_page": _fetch_web_page,
     "run_command": _run_command,
     "done": _done,
 }
