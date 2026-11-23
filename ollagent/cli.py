@@ -225,7 +225,7 @@ def _banner(cfg: Config, session_file: str, resumed: bool) -> None:
         print(" gpu       : none detected (inference runs on the CPU)")
     print(f" approve   : {'auto (--yolo)' if cfg.auto_approve else 'prompted'}")
     print(" Ctrl+C stops the current task; 'exit' quits & saves for later.")
-    print(" Type a task, then Enter. 'agent' (tools on), 'chat' (tools off), 'auto', 'new'.")
+    print(" Agent mode by default (web + tools). 'chat' = no tools. 'help' for commands.")
     print()
 
 
@@ -258,23 +258,26 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
         if low in ("agent", "/agent", "task", "/task"):
             cfg.chat = False
             agent.chat_mode = False
-            print("Switched to agent mode (tools enabled: read/write files, run commands).")
+            print("Switched to agent mode (tools enabled: read/write files, web search, run commands).")
             continue
         if low in ("auto", "/auto"):
             cfg.chat = False
-            print("Switched to auto mode (questions are chat, tasks use tools).")
+            print("Switched to auto mode (agent loop handles everything; chat only when forced).")
             continue
         if low in ("help", "/help", "?"):
             print("Commands:")
-            print("  agent / /agent  switch to agent mode (tools enabled)")
-            print("  chat / /chat    switch to chat mode (conversational, no tools)")
+            print("  agent / /agent  switch to agent mode (tools + web enabled — DEFAULT)")
+            print("  chat / /chat    switch to chat mode (conversational only, no tools)")
+            print("  auto / /auto    same as agent — alias")
             print("  auto / /auto    switch to auto mode (auto-routes tasks vs questions)")
             print("  new             clear conversation history and start fresh")
             print("  exit / quit / q save session and exit")
             continue
 
-        # Auto-route: casual questions → chat (no tools), else agent mode.
-        agent.chat_mode = cfg.chat or _looks_like_question(task)
+        # Route: only use pure chat (no tools) when explicitly forced with --chat or
+        # the `chat` command. Otherwise ALWAYS use the agent loop so the model can
+        # decide to call web_search / fetch_web_page even on plain questions.
+        agent.chat_mode = cfg.chat
 
         try:
             final = agent.run(task)
@@ -372,7 +375,9 @@ def main(argv=None) -> int:
 
     if args.task:
         task = " ".join(args.task)
-        agent.chat_mode = cfg.chat or _looks_like_question(task)
+        # Only use pure chat when explicitly forced with --chat.
+        # Otherwise run the agent loop so the model can decide to search the web.
+        agent.chat_mode = cfg.chat
         print(f"\033[90m[task] {task}\033[0m")
         try:
             final = agent.run(task)
