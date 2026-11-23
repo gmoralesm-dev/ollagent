@@ -377,6 +377,8 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             if not models:
                 print("Could not retrieve models (is Ollama running?).")
             else:
+                gpus = gpu.probe_gpus()
+                usable = gpu.usable_vram_mb(gpus, cfg.reserve_vram_mb) if gpus else 0
                 print("Installed models:")
                 for m in models:
                     m_name = m.get("name") or m.get("model") or str(m)
@@ -386,7 +388,17 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                     tag = f" ({caps_str})" if caps_str else ""
                     active = "  * " if m_name == cfg.model else "    "
                     suffix = " \033[92m(active)\033[0m" if m_name == cfg.model else ""
-                    print(f"{active}{m_name:<42} {size_gb:>5.2f} GB{tag}{suffix}")
+                    if gpu.is_vision_model(m):
+                        proc_tag = " \033[33m[CPU - vision]\033[0m"
+                    elif "cloud" in m_name.lower():
+                        proc_tag = " \033[36m[cloud]\033[0m"
+                    else:
+                        vd, _ = gpu.fit_verdict(gpu.predict_resident_mb(m.get("size", 0) or 0), usable)
+                        if vd in ("gpu", "tight"):
+                            proc_tag = " \033[32m[GPU]\033[0m"
+                        else:
+                            proc_tag = " \033[33m[CPU]\033[0m"
+                    print(f"{active}{m_name:<42} {size_gb:>5.2f} GB{proc_tag}{tag}{suffix}")
                 print("\nTo switch: model <name> (e.g. model qwen2.5-coder:3b)")
             continue
         if low.startswith("model ") or low.startswith("/model "):
@@ -411,12 +423,15 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                     else:
                         matched = target
                 agent.switch_model(matched)
-                fitted = gpu.suggest_ctx(cfg, agent.llm)
+                fitted = gpu.suggest_ctx(cfg, agent.llm, matched)
                 if fitted and fitted != cfg.num_ctx:
                     cfg.num_ctx = fitted
                     print(f"\033[90m[auto-fit] adjusted num_ctx to {fitted} for VRAM\033[0m")
                 tool_note = "native tools" if agent.native_tools else "JSON prompt"
                 print(f"\033[92m[switched to model: {matched} ({tool_note}, ctx: {cfg.num_ctx})]\033[0m")
+                gpu_warn = gpu.startup_warning(cfg, agent.llm, matched)
+                if gpu_warn:
+                    print(f"\033[33m[gpu] {gpu_warn}\033[0m")
             continue
         if low in ("plan", "/plan", "plan auto"):
             cfg.plan_mode = "auto"

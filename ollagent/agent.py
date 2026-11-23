@@ -263,6 +263,9 @@ class Agent:
 
     def switch_model(self, model_name: str) -> None:
         """Switch the active model dynamically, keeping conversation history."""
+        old_model = self.cfg.model
+        if old_model and old_model != model_name:
+            self.llm.unload_model(old_model)
         self.cfg.model = model_name
         self.llm = Ollama(self.cfg)
         self.native_tools = "tools" in self.llm.capabilities()

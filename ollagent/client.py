@@ -118,6 +118,21 @@ class Ollama:
                 TimeoutError, json.JSONDecodeError):
             return []
 
+    def unload_model(self, model: Optional[str] = None) -> bool:
+        """Evict a model from VRAM immediately by setting keep_alive to 0."""
+        target = model or self.cfg.model
+        try:
+            req = urllib.request.Request(
+                f"{self.base}/api/generate",
+                data=json.dumps({"model": target, "keep_alive": 0}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10):
+                return True
+        except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+            return False
+
     # -- model interaction ---------------------------------------------
     def capabilities(self) -> List[str]:
         """Ask /api/show what the model supports (e.g. ['tools', 'thinking'])."""

@@ -187,6 +187,24 @@ def fit_verdict(resident_mb: float, usable_mb: int) -> Tuple[str, int]:
     return "gpu", min(ctx, _MAX_CTX)
 
 
+def is_vision_model(entry_or_name: Any) -> bool:
+    """Return True if the model is a multimodal vision-language model.
+
+    Ollama's Vulkan backend (libggml-vulkan) cannot offload mmproj multimodal
+    vision projectors to the GPU and falls back to `--load-mode none` (100% CPU).
+    """
+    if isinstance(entry_or_name, dict):
+        details = entry_or_name.get("details") or {}
+        family = str(details.get("family") or "").lower()
+        families = [str(f).lower() for f in details.get("families") or []]
+        if "vl" in family or any("vl" in f for f in families):
+            return True
+        name = str(entry_or_name.get("name") or "").lower()
+    else:
+        name = str(entry_or_name or "").lower()
+    return "-vl" in name or "vl-" in name or ":vl" in name or "vision" in name or "qwen3vl" in name
+
+
 def suggest_ctx(cfg: Config, llm: Ollama,
                 model: Optional[str] = None) -> Optional[int]:
     """Context size that should let ``model`` stay on the GPU, if any.
@@ -194,10 +212,13 @@ def suggest_ctx(cfg: Config, llm: Ollama,
     Returns None when there is nothing to suggest (no GPU, unknown model, or
     a model that simply does not fit).
     """
+    target = model or cfg.model
+    if is_vision_model(target):
+        return None
     usable = usable_vram_mb(probe_gpus(), cfg.reserve_vram_mb)
     if usable <= 0:
         return None
-    size = _download_size(llm, model or cfg.model)
+    size = _download_size(llm, target)
     if not size:
         return None
     verdict, ctx = fit_verdict(predict_resident_mb(size), usable)
@@ -235,6 +256,9 @@ def _fit_rows(cfg: Config, llm: Ollama,
             size = 0
         if size == 0 or "cloud" in name.lower():
             rows.append((name, "cloud", "remote GPU (no local VRAM needed)"))
+            continue
+        if is_vision_model(entry):
+            rows.append((name, f"{size / 1e9:.2f} GB", "vision model — Ollama Vulkan forces CPU"))
             continue
         verdict, ctx = fit_verdict(predict_resident_mb(size), usable_mb)
         if verdict == "gpu":
@@ -325,6 +349,10 @@ def startup_warning(cfg: Config, llm: Ollama,
         if matches and m.size and m.size_vram == 0:
             return (f"'{m.name}' is resident with 0% offload (100% CPU). "
                     f"Try a smaller --ctx or a smaller model — see `--gpu`.")
+
+    if is_vision_model(target):
+        return (f"'{target}' is a vision model — Ollama's Vulkan backend cannot offload "
+                f"vision layers and will run on the CPU (expect slow generation).")
 
     size = _download_size(llm, target)
     if size:
