@@ -116,6 +116,7 @@ _ACTION_HINTS = (
     "execute", "save", "implement", "mkdir", "touch",
     "compile", "download", "clone", "commit", "patch", "modify",
     "browse", "google", "web", "internet", "fetch", "lookup", "online", "url",
+    "wake", "schedule", "remember", "remind", "sleep",
 )
 
 _QUESTION_HINTS = (
