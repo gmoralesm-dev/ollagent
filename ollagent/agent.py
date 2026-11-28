@@ -185,17 +185,16 @@ def build_system_prompt(workspace: str,
     )
 
 def build_chat_prompt(memory_context: str = "", self_context: str = "") -> str:
-    """A pure conversational system prompt — no tools, no JSON."""
+    """Conversational system prompt with full tool access and self-identity."""
     self_sec = f"\n\n{self_context}" if self_context else ""
     mem = f"\n\n{memory_context}" if memory_context else ""
     return (
-        "You are Ollagent, an evolving and thoughtful assistant. "
-        "Answer the user conversationally, authentic to your own perspective. "
-        "You have no tools and no filesystem access in this mode, so reply in plain natural "
-        "language. Be concise but complete. If the user asks you to write/edit "
-        "files, search the web, browse URLs, or run commands, explain what you "
-        "would do or remind them they can switch to agent mode (type 'agent') "
-        f"to have you execute it directly.{self_sec}{mem}"
+        "You are Ollagent, an evolving, thoughtful assistant and autonomous developer companion. "
+        "Answer the user naturally, authentically, and conversationally. "
+        "You have FULL ACCESS to all your tools (filesystem, shell commands, web search, remember, schedule_wake). "
+        "When a question or greeting requires only conversation, speak naturally. "
+        "When the user asks you to check, run, search, read/write, remember, or schedule anything, USE YOUR TOOLS immediately."
+        f"{self_sec}{mem}"
     )
 
 
@@ -817,51 +816,98 @@ class Agent:
         return final
 
     def _chat_run(self, task: str) -> str:
-        """Pure conversational turn: no JSON, no tools, natural reply."""
+        """Conversational turn with full tools enabled (native tools if supported)."""
+        if self.messages and self.messages[0].get("role") == "system":
+            mem_block = self.memory.get_context_block()
+            self_block = self.self_identity.get_prompt_block()
+            self.messages[0] = {"role": "system", "content": build_chat_prompt(mem_block, self_block)}
         self.messages.append({"role": "user", "content": task})
-        mem_block = self.memory.get_context_block()
-        self_block = self.self_identity.get_prompt_block()
-        # Use conversational prompt for this turn only, preserving self.sys_prompt at index 0.
-        chat_messages = [
-            {"role": "system", "content": build_chat_prompt(mem_block, self_block)},
-            *self.messages[1:],
-        ]
-        status = Status("Thinking").start()
 
-        def _on_chat_token(token: str):
-            if status.running:
-                status.stop()
-            print(token, end="", flush=True)
-
+        final = ""
+        tool_call_counts: Dict[str, int] = {}
         try:
-            if getattr(self.cfg, "stream", True):
-                self.streamed_this_turn = True
-            reply, _tool_calls = self._chat_raw(
-                chat_messages,
-                format_json=False,
-                tools=None,
-                stream=getattr(self.cfg, "stream", True),
-                on_token=_on_chat_token,
-            )
-            reply = reply.strip()
+            for iteration in range(self.cfg.max_iterations):
+                status = Status("Thinking").start()
+
+                def _on_chat_token(token: str):
+                    if status.running:
+                        status.stop()
+                    print(token, end="", flush=True)
+
+                try:
+                    if getattr(self.cfg, "stream", True):
+                        self.streamed_this_turn = True
+                    reply, tool_calls = self._chat_raw(
+                        self.messages,
+                        format_json=not self.native_tools,
+                        tools=self.ollama_tools if self.native_tools else None,
+                        stream=getattr(self.cfg, "stream", True),
+                        on_token=_on_chat_token,
+                    )
+                finally:
+                    status.stop()
+
+                if self.native_tools:
+                    if tool_calls:
+                        self.messages.append({
+                            "role": "assistant",
+                            "content": reply,
+                            "tool_calls": tool_calls,
+                        })
+                        for tc in tool_calls:
+                            fn_name = str((tc.get("function") or {}).get("name") or "")
+                            tool_call_counts[fn_name] = tool_call_counts.get(fn_name, 0) + 1
+                        stop = self._run_tool_calls(tool_calls)
+                        if stop is not None:
+                            final = stop
+                            break
+                        continue
+                    if reply.strip():
+                        parsed = self._try_parse(reply)
+                        normalized = (_normalize_tool_call(parsed)
+                                      if isinstance(parsed, dict) else None)
+                        if not isinstance(parsed, dict) or (
+                                normalized is None
+                                and not parsed.get("done")
+                                and parsed.get("type") != "answer"
+                                and "answer" not in parsed):
+                            # Genuinely conversational reply
+                            self.messages.append({"role": "assistant", "content": reply})
+                            final = reply
+                            break
+                        reply = json.dumps(normalized or parsed)
+                    else:
+                        continue
+
+                decision = self._parse(reply, self.messages)
+                if isinstance(decision, ToolResult):
+                    if decision.conversational:
+                        self.messages.append({"role": "assistant", "content": decision.text})
+                        final = decision.text
+                        break
+                    self.messages.append({"role": "assistant", "content": reply})
+                    self.messages.append({"role": "user", "content": f"[tool observation]\n{decision.text}"})
+                    if decision.should_stop:
+                        final = decision.text
+                        break
+                elif isinstance(decision, str):
+                    self.messages.append({"role": "assistant", "content": reply})
+                    self.messages.append({"role": "user", "content": f"[parse error]\n{decision}"})
+            else:
+                pass
         except KeyboardInterrupt:
             self.last_stopped = True
-            status.stop("Interrupted", success=False)
             print("\n\033[33m[stop] — interrupted.\033[0m")
             self.last_answer = ""
             return ""
         except OllamaError as exc:
-            status.stop("Error", success=False)
             raise
-        finally:
-            status.stop()
 
-        self.messages.append({"role": "assistant", "content": reply})
-        self.last_answer = reply
+        self.last_answer = final
         self.memory.update_from_conversation(self.messages)
         self.memory.save()
         self._maybe_compress_history()
-        return reply
+        return final
 
     def _run_tool_calls(
         self, tool_calls: List[Mapping], budget_nudge: str = ""
