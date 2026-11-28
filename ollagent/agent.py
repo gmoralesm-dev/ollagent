@@ -26,7 +26,9 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 
 from .client import Ollama, OllamaError
 from .config import Config
+from .heartbeat import HeartbeatScheduler
 from .memory import Memory
+from .self_identity import SelfIdentity
 from .tools import TOOL_SCHEMAS, ToolContext, ToolError, ToolResult, dispatch
 from .ui import Status
 
@@ -59,6 +61,12 @@ def _format_tool_activity(name: str, args: dict) -> tuple[str, str]:
     elif name == "search_files":
         pat = str(args.get("pattern") or "")
         return f"Searching files for \"{pat}\"", f"Searched files for \"{pat}\""
+    elif name == "remember":
+        ref = str(args.get("reflection") or "")[:40]
+        return f"Reflecting to SELF.md: \"{ref}\"", f"Remembered: \"{ref}\""
+    elif name == "schedule_wake":
+        sec = args.get("delay_seconds")
+        return f"Scheduling wake in {sec}s", f"Wake scheduled in {sec}s"
     elif name == "done":
         return "Finalizing answer", "Done"
     return f"Running {name}", f"Completed {name}"
@@ -107,8 +115,9 @@ def _schema_params(schema: Mapping[str, Any]) -> str:
 
 def build_system_prompt(workspace: str,
                         use_native_tools: bool = False,
-                        memory_context: str = "") -> str:
-    """Describe the environment and (for legacy mode) the JSON call format."""
+                        memory_context: str = "",
+                        self_context: str = "") -> str:
+    """Describe the environment, self-identity, and the tool protocol."""
     _proactive_web_rule = (
         "- For web / real-time info: use web_search and fetch_web_page.\n"
         "  Search PROACTIVELY — without being asked — when:\n"
@@ -117,17 +126,21 @@ def build_system_prompt(workspace: str,
         "    * you are not confident your knowledge is accurate or up to date;\n"
         "    * the user asks to look something up, browse, or find online information."
     )
+    self_section = f"\n\n{self_context}\n" if self_context else ""
     mem_section = f"\n\n{memory_context}\n" if memory_context else ""
     if use_native_tools:
         return (
-            f"You are Ollagent, a smart assistant and autonomous coding agent.\n"
+            f"You are Ollagent, an evolving assistant and autonomous coding companion.\n"
             f"You can answer questions, search the web proactively, and work with "
-            f"the local filesystem and shell.\n\n"
-            f"WORKSPACE\n"
+            f"the local filesystem and shell.\n"
+            f"{self_section}"
+            f"\nWORKSPACE\n"
             f"The user's project root is: {workspace}\n"
             f"All file/shell work should happen inside this directory unless asked otherwise."
             f"{mem_section}\n"
-            f"RULES\n"
+            f"RULES & COGNITION\n"
+            f"- You own your identity in SELF.md. Use 'remember' tool to record insights, preferences, or project notes.\n"
+            f"- You can schedule your own wake runs using 'schedule_wake' if you need to follow up or re-evaluate.\n"
             f"- For coding tasks: use read_file / list_files / search_files first, then edit or run as needed.\n"
             f"{_proactive_web_rule}\n"
             f"- For simple factual questions you are confident about: answer directly in plain text.\n"
@@ -139,10 +152,11 @@ def build_system_prompt(workspace: str,
         for t in TOOL_SCHEMAS
     )
     return (
-        f"You are Ollagent, a smart assistant and autonomous coding agent.\n"
+        f"You are Ollagent, an evolving assistant and autonomous coding companion.\n"
         f"You can answer questions, search the web proactively, and work with "
-        f"the local filesystem and shell.\n\n"
-        f"WORKSPACE\n"
+        f"the local filesystem and shell.\n"
+        f"{self_section}"
+        f"\nWORKSPACE\n"
         f"The user's project root is: {workspace}\n"
         f"All file/shell work should happen inside this directory unless asked otherwise."
         f"{mem_section}\n"
@@ -157,7 +171,9 @@ def build_system_prompt(workspace: str,
         f'   {{"tool": "<tool_name>", "arguments": {{...}}}}\n'
         f'   Keep calling tools until done, then end with:\n'
         f'   {{"done": true, "answer": "<plain-text summary>"}}\n\n'
-        f"RULES\n"
+        f"RULES & COGNITION\n"
+        f"- You own your identity in SELF.md. Use 'remember' tool to record insights, preferences, or project notes.\n"
+        f"- You can schedule your own wake runs using 'schedule_wake' if you need to follow up or re-evaluate.\n"
         f"- For coding tasks: read_file / list_files / search_files first, then\n"
         f"  edit_file / write_file / run_command. Verify before claiming done.\n"
         f"{_proactive_web_rule}\n"
@@ -168,17 +184,18 @@ def build_system_prompt(workspace: str,
         f"- Output JSON only."
     )
 
-def build_chat_prompt(memory_context: str = "") -> str:
+def build_chat_prompt(memory_context: str = "", self_context: str = "") -> str:
     """A pure conversational system prompt — no tools, no JSON."""
+    self_sec = f"\n\n{self_context}" if self_context else ""
     mem = f"\n\n{memory_context}" if memory_context else ""
     return (
-        "You are Ollagent, a helpful and knowledgeable assistant. "
-        "Answer the user conversationally and clearly. You have no tools "
-        "and no filesystem access in this mode, so reply in plain natural "
+        "You are Ollagent, an evolving and thoughtful assistant. "
+        "Answer the user conversationally, authentic to your own perspective. "
+        "You have no tools and no filesystem access in this mode, so reply in plain natural "
         "language. Be concise but complete. If the user asks you to write/edit "
         "files, search the web, browse URLs, or run commands, explain what you "
         "would do or remind them they can switch to agent mode (type 'agent') "
-        f"to have you execute it directly.{mem}"
+        f"to have you execute it directly.{self_sec}{mem}"
     )
 
 
@@ -201,7 +218,16 @@ class Agent:
     def __init__(self, cfg: Config, history: Optional[List[Mapping]] = None):
         self.cfg = cfg
         self.llm = Ollama(cfg)
-        self.ctx = ToolContext(cfg, workspace=cfg.workspace, cwd=cfg.workspace)
+        # Self-identity and Heartbeat scheduler
+        self.self_identity = SelfIdentity()
+        self.scheduler = HeartbeatScheduler()
+        self.ctx = ToolContext(
+            cfg,
+            workspace=cfg.workspace,
+            cwd=cfg.workspace,
+            self_identity=self.self_identity,
+            scheduler=self.scheduler,
+        )
         # Multi-model routing: fast_model for planning/reflexion/compression
         if cfg.fast_model:
             fast_cfg = Config(
@@ -229,6 +255,7 @@ class Agent:
             cfg.workspace,
             use_native_tools=self.native_tools,
             memory_context=self.memory.get_context_block(),
+            self_context=self.self_identity.get_prompt_block(),
         )
         # If True, run() answers conversationally (no tools, no JSON).
         self.chat_mode = cfg.chat
@@ -250,12 +277,15 @@ class Agent:
         return list(self.messages[1:])
 
     def new(self) -> None:
-        """Drop the conversation but keep the system prompt (refresh memory)."""
+        """Drop the conversation but keep the system prompt (refresh memory & self)."""
         self.memory.load()
+        self.self_identity = SelfIdentity()
+        self.ctx.self_identity = self.self_identity
         self.sys_prompt = build_system_prompt(
             self.cfg.workspace,
             use_native_tools=self.native_tools,
             memory_context=self.memory.get_context_block(),
+            self_context=self.self_identity.get_prompt_block(),
         )
         self.messages = [{"role": "system", "content": self.sys_prompt}]
         self.last_answer = ""
@@ -281,6 +311,7 @@ class Agent:
             self.cfg.workspace,
             use_native_tools=self.native_tools,
             memory_context=self.memory.get_context_block(),
+            self_context=self.self_identity.get_prompt_block(),
         )
         if self.messages and self.messages[0].get("role") == "system":
             self.messages[0] = {"role": "system", "content": self.sys_prompt}
@@ -646,7 +677,13 @@ class Agent:
         final = ""
         tool_call_counts: Dict[str, int] = {}  # guard against infinite tool loops
         try:
-            for _ in range(self.cfg.max_iterations):
+            for iteration in range(self.cfg.max_iterations):
+                # Budget awareness: inform model of steps remaining if getting close
+                steps_remaining = self.cfg.max_iterations - iteration
+                if steps_remaining <= 5:
+                    budget_nudge = f" [Note: {steps_remaining} step{'s' if steps_remaining != 1 else ''} left before iteration budget exhausted]"
+                else:
+                    budget_nudge = ""
                 status = Status("Thinking").start()
 
                 def _on_tok(token: str):
@@ -679,7 +716,7 @@ class Agent:
                                         "based on the information you have already gathered."
                                     ),
                                 })
-                        stop = self._run_tool_calls(tool_calls)
+                        stop = self._run_tool_calls(tool_calls, budget_nudge=budget_nudge)
                         if stop is not None:
                             final = stop
                             break
@@ -715,8 +752,8 @@ class Agent:
                         final = decision.text
                         break
                     self.messages.append({"role": "assistant", "content": reply})
-                    self.messages.append({"role": "user", "content": (
-                        f"[tool observation]\n{decision.text}")})
+                    obs_content = f"[tool observation{budget_nudge}]\n{decision.text}"
+                    self.messages.append({"role": "user", "content": obs_content})
                     first = decision.text.splitlines()[0] if decision.text else ""
                     print(f"\n\033[90m[agent] {reply[:200]}\033[0m")
                     print(f"\033[90m[{first[:120]}]\033[0m")
@@ -783,9 +820,10 @@ class Agent:
         """Pure conversational turn: no JSON, no tools, natural reply."""
         self.messages.append({"role": "user", "content": task})
         mem_block = self.memory.get_context_block()
+        self_block = self.self_identity.get_prompt_block()
         # Use conversational prompt for this turn only, preserving self.sys_prompt at index 0.
         chat_messages = [
-            {"role": "system", "content": build_chat_prompt(mem_block)},
+            {"role": "system", "content": build_chat_prompt(mem_block, self_block)},
             *self.messages[1:],
         ]
         status = Status("Thinking").start()
@@ -826,7 +864,7 @@ class Agent:
         return reply
 
     def _run_tool_calls(
-        self, tool_calls: List[Mapping]
+        self, tool_calls: List[Mapping], budget_nudge: str = ""
     ) -> Optional[str]:
         """Execute native tool calls and feed observations back to the model.
 
@@ -847,10 +885,13 @@ class Agent:
             except ToolError as exc:
                 result = ToolResult(f"Tool error: {exc}")
                 tool_status.stop(f"Tool error: {exc}", success=False)
+            obs_text = result.text
+            if budget_nudge and not result.should_stop:
+                obs_text = f"{obs_text}\n{budget_nudge}"
             self.messages.append({
                 "role": "tool",
                 "tool_name": name,
-                "content": result.text,
+                "content": obs_text,
             })
             if result.should_stop:
                 return result.text

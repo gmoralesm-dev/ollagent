@@ -144,6 +144,30 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "remember",
+        "description": "Record a persistent learning, reflection, preference, or fact into your self-identity journal (SELF.md). You own this notebook across sessions.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reflection": {"type": "string", "description": "The thought, realization, learned preference, or note to remember."},
+                "section": {"type": "string", "description": "Optional section header, e.g. 'Learnings', 'User Preferences', 'Project Observations'."},
+            },
+            "required": ["reflection"],
+        },
+    },
+    {
+        "name": "schedule_wake",
+        "description": "Schedule yourself to wake up autonomously after a delay (in seconds) to check or do something with a specific reason.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "delay_seconds": {"type": "number", "description": "Number of seconds until wake up (e.g. 60, 300, 3600)."},
+                "reason": {"type": "string", "description": "Why you want to wake up and what you plan to check."},
+            },
+            "required": ["delay_seconds", "reason"],
+        },
+    },
+    {
         "name": "done",
         "description": "Signal the task is finished, with a short summary.",
         "parameters": {
@@ -196,15 +220,18 @@ def _sanitize_code_text(text: str, path: str) -> str:
 
 
 class ToolContext:
-    """Shared state passed to every tool: config, workspace root, cwd."""
+    """Shared state passed to every tool: config, workspace root, cwd, identity, scheduler."""
 
-    def __init__(self, cfg: Config, workspace: str, cwd: str):
+    def __init__(self, cfg: Config, workspace: str, cwd: str,
+                 self_identity: Any = None, scheduler: Any = None):
         self.cfg = cfg
         self.workspace = os.path.realpath(workspace)
         self.cwd = cwd
         self.auto_approve = cfg.auto_approve
         self.sandbox = cfg.sandbox
         self.command_timeout = cfg.command_timeout
+        self.self_identity = self_identity
+        self.scheduler = scheduler
 
     def resolve(self, path: str) -> str:
         """Resolve a possibly-relative path against the cwd (workspace)."""
@@ -548,6 +575,33 @@ def _done(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     return ToolResult(f"TASK COMPLETE. Summary: {summary}", should_stop=True)
 
 
+def _remember(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    reflection = str(args.get("reflection", "")).strip()
+    if not reflection:
+        raise ToolError("remember requires a non-empty reflection string.")
+    section = args.get("section")
+    if section:
+        section = str(section).strip()
+    if ctx.self_identity is not None:
+        ctx.self_identity.append_reflection(reflection, section=section)
+        return ToolResult(f"Recorded into your persistent SELF.md: '{reflection}'")
+    return ToolResult("Self-identity store not initialized.")
+
+
+def _schedule_wake(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    try:
+        delay = float(args.get("delay_seconds", 60))
+    except (ValueError, TypeError):
+        delay = 60.0
+    reason = str(args.get("reason", "")).strip() or "Autonomous wake check"
+    if ctx.scheduler is not None:
+        wake_id = ctx.scheduler.schedule(delay, reason)
+        return ToolResult(
+            f"Scheduled wake-up '{wake_id}' in {int(delay)}s with reason: '{reason}'."
+        )
+    return ToolResult("Scheduler not active.")
+
+
 # ----------------------------------------------------------------------
 # Registry / dispatch
 # ----------------------------------------------------------------------
@@ -561,6 +615,8 @@ TOOLS: Dict[str, Callable[[ToolContext, Dict[str, Any]], ToolResult]] = {
     "web_search": _web_search,
     "fetch_web_page": _fetch_web_page,
     "run_command": _run_command,
+    "remember": _remember,
+    "schedule_wake": _schedule_wake,
     "done": _done,
 }
 

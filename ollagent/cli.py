@@ -18,7 +18,9 @@ import argparse
 import json
 import os
 import re
+import select
 import sys
+import time
 
 from . import __version__
 from . import gpu
@@ -373,12 +375,30 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                      resumed: bool) -> None:
     _banner(cfg, session_file, resumed, llm=agent.llm)
     while True:
-        try:
-            task = input("\n\033[1mollagent> \033[0m").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nBye — session saved for later.")
-            _save_session(session_file, cfg, agent.history())
-            break
+        # Check if there is an autonomous wake schedule due
+        due_wake = agent.scheduler.pop_due_wake()
+        if due_wake:
+            print(f"\n\033[35m[autonomous wake] Triggered scheduled check: '{due_wake.reason}'\033[0m")
+            task = f"[Autonomous wake-up check]: {due_wake.reason}. Review current state, inspect what you need, record any findings into SELF.md with 'remember', and provide a brief status."
+        else:
+            try:
+                # If a schedule is pending and stdin is a terminal, wait with timeout
+                next_wake_sec = agent.scheduler.time_until_next_wake()
+                if sys.stdin.isatty() and next_wake_sec is not None:
+                    sys.stdout.write("\n\033[1mollagent> \033[0m")
+                    sys.stdout.flush()
+                    # Wait for user input or wake timer
+                    timeout = min(1.0, max(0.1, next_wake_sec))
+                    rlist, _, _ = select.select([sys.stdin], [], [], timeout)
+                    if not rlist:
+                        continue
+                    task = sys.stdin.readline().strip()
+                else:
+                    task = input("\n\033[1mollagent> \033[0m").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nBye — session saved for later.")
+                _save_session(session_file, cfg, agent.history())
+                break
         if not task:
             continue
         low = task.lower()
@@ -413,6 +433,8 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
             print("  plan always           always decompose every task into subtasks")
             print("  plan off              disable planning (classic single-loop)")
             print("  branch <name>         branch session to .ollagent_session_<name>.json")
+            print("  self                  view current self-identity journal (SELF.md)")
+            print("  schedules             view pending self-scheduled wake triggers")
             print("  memory                show persistent facts remembered across sessions")
             print("  remember <k>=<v>      store a fact manually in persistent memory")
             print("  forget <k>            remove a fact from persistent memory")
@@ -517,6 +539,23 @@ def _run_interactive(agent: Agent, cfg: Config, session_file: str,
                 bfile = os.path.join(cfg.workspace, f".ollagent_session_{bname}.json")
                 _save_session(bfile, cfg, agent.history())
                 print(f"\033[92m[branched session saved to {bfile}]\033[0m")
+            continue
+        if low in ("self", "/self"):
+            content = agent.self_identity.get_content()
+            print(f"\033[36m--- SELF IDENTITY ({agent.self_identity.path}) ---\033[0m")
+            print(content)
+            print("\033[36m--------------------------------------------\033[0m")
+            continue
+        if low in ("schedules", "/schedules"):
+            schedules = agent.scheduler.list_schedules()
+            if not schedules:
+                print("No pending wake schedules.")
+            else:
+                print("Pending wake schedules:")
+                now = time.time()
+                for s in schedules:
+                    remaining = max(0, int(s.wake_at - now))
+                    print(f"  • [{s.id}] in {remaining}s: '{s.reason}'")
             continue
         if low in ("memory", "/memory"):
             facts = agent.memory.facts
