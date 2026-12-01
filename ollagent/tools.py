@@ -169,10 +169,24 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
     },
     {
         "name": "done",
-        "description": "Signal the task is finished, with a short summary.",
+        "description": (
+            "Signal the task is finished, with a short summary. Run the "
+            "build/tests (run_command) after your last edit first; if the "
+            "work cannot be run here, pass 'unverified' with the reason."
+        ),
         "parameters": {
             "type": "object",
-            "properties": {"summary": {"type": "string"}},
+            "properties": {
+                "summary": {"type": "string"},
+                "unverified": {
+                    "type": "string",
+                    "description": (
+                        "Optional. One line saying why the change cannot be "
+                        "checked by running something (e.g. 'docs only'). "
+                        "Using it is honest; skipping the check silently is not."
+                    ),
+                },
+            },
             "required": ["summary"],
         },
     },
@@ -232,6 +246,26 @@ class ToolContext:
         self.command_timeout = cfg.command_timeout
         self.self_identity = self_identity
         self.scheduler = scheduler
+        # Verification bookkeeping (see `_done`): every write/edit gets a
+        # sequence number, every command does too. If the last edit is newer
+        # than the last command, nothing has looked at the change yet.
+        self.seq = 0
+        self.last_edit_seq = 0
+        self.last_run_seq = -1
+        self.edited_paths: List[str] = []
+        self.done_refusals = 0
+
+    def record_edit(self, path: str) -> None:
+        """Note that a file changed — arms the verification gate."""
+        self.seq += 1
+        self.last_edit_seq = self.seq
+        if path not in self.edited_paths:
+            self.edited_paths.append(path)
+
+    def record_command(self, returncode: int) -> None:
+        """Note that a command ran, whatever it returned."""
+        self.seq += 1
+        self.last_run_seq = self.seq
 
     def resolve(self, path: str) -> str:
         """Resolve a possibly-relative path against the cwd (workspace)."""
@@ -307,6 +341,7 @@ def _write_file(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(content)
+    ctx.record_edit(path)
     return ToolResult(f"Wrote {len(content)} bytes to {path}")
 
 
@@ -338,6 +373,7 @@ def _edit_file(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     _approve(ctx, f"EDIT FILE {path} ({count} replacement(s))")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(text)
+    ctx.record_edit(path)
     return ToolResult(f"Applied {count} replacement(s) in {path}")
 def _list_files(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     path = ctx.check_sandbox(args.get("path") or ".")
@@ -553,6 +589,7 @@ def _run_command(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         proc = subprocess.run(command, shell=True, capture_output=True, text=True,
                               timeout=timeout, cwd=ctx.cwd)
     except subprocess.TimeoutExpired as exc:
+        ctx.record_command(-1)
         return ToolResult(
             f"Command timed out after {timeout}s. Partial output:\n"
             f"{exc.stdout or ''}\n{exc.stderr or ''}"
@@ -560,6 +597,7 @@ def _run_command(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     except OSError as exc:
         raise ToolError(f"Could not run command: {exc}")
 
+    ctx.record_command(proc.returncode)
     parts = []
     if proc.stdout:
         parts.append("STDOUT:\n" + proc.stdout)
@@ -571,7 +609,50 @@ def _run_command(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
 
 
 def _done(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    """Finish the task — but never let a summary stand in for a check.
+
+    The system prompt already asks the model to verify its work. Small local
+    models skip that step constantly: they edit a file, then call `done` with
+    "I fixed it" and no command ever ran. The gate is cheap, silent when the
+    work was checked, and admits an honest exception:
+
+      - files edited after the last command  -> refuse once, ask for a run
+      - `unverified` given with a reason     -> accept, and label it
+      - nothing edited at all                -> not armed, accept
+
+    It refuses at most once per turn, so a model that cannot run anything
+    still finishes instead of looping; the second `done` is accepted and
+    labelled `unverified` in the transcript where it is visible.
+    """
     summary = str(args.get("summary", ""))
+    unverified = str(args.get("unverified", "") or "").strip()
+
+    if not unverified and ctx.cfg.verify_gate:
+        unread = ctx.last_edit_seq > 0 and ctx.last_edit_seq > ctx.last_run_seq
+        if unread:
+            ctx.done_refusals += 1
+            if ctx.done_refusals == 1:
+                touched = ", ".join(ctx.edited_paths[-3:])
+                return ToolResult(
+                    "Not done yet: files changed after the last command ran, "
+                    "so nothing has checked them.\n"
+                    f"  changed: {touched}\n"
+                    "Run the build, the tests, or the script itself with "
+                    "run_command, then call done again. If this change "
+                    "genuinely cannot be run here (docs, config for another "
+                    "machine), repeat done with "
+                    '\"unverified\": \"<one line why>\".'
+                )
+            return ToolResult(
+                "TASK COMPLETE (unverified: no command ran after the last "
+                f"edit). Summary: {summary}", should_stop=True
+            )
+
+    if unverified:
+        return ToolResult(
+            f"TASK COMPLETE (unverified: {unverified}). Summary: {summary}",
+            should_stop=True,
+        )
     return ToolResult(f"TASK COMPLETE. Summary: {summary}", should_stop=True)
 
 

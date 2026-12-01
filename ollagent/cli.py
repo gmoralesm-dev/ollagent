@@ -56,6 +56,9 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Auto-approve all file writes and shell commands.")
     p.add_argument("--no-sandbox", action="store_true",
                    help="Allow file access outside the workspace.")
+    p.add_argument("--no-verify-gate", action="store_true",
+                   help="Let the model call done without a command running "
+                        "after its last edit (the check is on by default).")
     p.add_argument("--cwd", default=None,
                    help="Workspace directory to operate in (default: current).")
     p.add_argument("--session", default=None,
@@ -219,6 +222,8 @@ def _apply_args(cfg: Config, args: argparse.Namespace) -> None:
         cfg.auto_approve = True
     if args.no_sandbox:
         cfg.sandbox = False
+    if getattr(args, "no_verify_gate", False):
+        cfg.verify_gate = False
     if args.cwd:
         raw = args.cwd.strip()
         cfg.workspace = os.path.abspath(raw)
@@ -367,6 +372,7 @@ def _banner(cfg: Config, session_file: str, resumed: bool,
     else:
         print(" gpu       : none detected (inference runs on the CPU)")
     print(f" approve   : {'auto (--yolo)' if cfg.auto_approve else 'prompted'}")
+    print(f" verify    : {'gate on (done needs a run after the last edit)' if cfg.verify_gate else 'off'}")
     print(" Ctrl+C stops the current task; 'exit' quits & saves for later.")
     print(" Agent mode by default (web + tools). 'chat' = no tools. 'help' for commands.")
     print()

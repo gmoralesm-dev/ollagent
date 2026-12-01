@@ -42,6 +42,11 @@ class Config:
     think: bool = False
     # Restrict file access to the workspace directory tree.
     sandbox: bool = True
+    # Refuse a silent `done` when files changed after the last command ran.
+    # A summary is a claim; a claim needs a receipt. The agent can still
+    # finish by passing `unverified` with a reason, and the transcript shows
+    # the label. Disable with --no-verify-gate or OLLAGENT_VERIFY_GATE=0.
+    verify_gate: bool = True
     # Force purely conversational mode (no tools) even for tasks.
     chat: bool = False
     # Plan-and-Execute mode:
@@ -111,6 +116,8 @@ def from_env() -> Config:
         cfg.keep_alive = os.environ["OLLAGENT_KEEP_ALIVE"]
     if os.environ.get("OLLAGENT_GPU_CHECK", "").lower() in ("0", "false", "no", "off"):
         cfg.gpu_check = False
+    if os.environ.get("OLLAGENT_VERIFY_GATE", "").lower() in ("0", "false", "no", "off"):
+        cfg.verify_gate = False
     if os.environ.get("OLLAGENT_FAST_MODEL"):
         cfg.fast_model = os.environ["OLLAGENT_FAST_MODEL"]
     return cfg

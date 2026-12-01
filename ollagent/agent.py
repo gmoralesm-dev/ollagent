@@ -145,7 +145,11 @@ def build_system_prompt(workspace: str,
             f"{_proactive_web_rule}\n"
             f"- For simple factual questions you are confident about: answer directly in plain text.\n"
             f"- Prefer edit_file over write_file for small changes.\n"
-            f"- If a tool reports an error, adapt and retry. Be concise."
+            f"- If a tool reports an error, adapt and retry.\n"
+            f"- Verify your work (run builds/tests) after your last edit, then call done.\n"
+            f"- If the change genuinely cannot be run here (docs, config for another "
+            f"machine), call done with an \"unverified\" reason instead of pretending it "
+            f"was checked. Be concise."
         )
     tools_desc = "\n".join(
         f"- {t['name']}({_schema_params(t)}): {t['description']}"
@@ -181,6 +185,12 @@ def build_system_prompt(workspace: str,
         f'  {{"type": "answer", "text": "..."}} — no tool needed.\n'
         f"- Prefer edit_file with an exact old_string over write_file for small changes.\n"
         f"- If a tool reports an error, adapt and retry.\n"
+        f"- Never claim completion without verifying: run the build, the tests, or the\n"
+        f"  script itself AFTER your last edit, then finish with\n"
+        f'  {{"done": true, "answer": "..."}}.\n'
+        f"- If the change genuinely cannot be run here, finish with\n"
+        f'  {{"done": true, "unverified": "<one line why>", "answer": "..."}} instead of\n'
+        f"  implying it was checked. Keep it concise.\n"
         f"- Output JSON only."
     )
 
@@ -393,6 +403,7 @@ class Agent:
         Uses a fresh conversation (not self.messages) so each step gets a
         small, clean context.  Returns a capped result string.
         """
+        self.ctx.done_refusals = 0
         ctx_note = (
             f"You are working on step of a larger task.\n"
             f"ORIGINAL TASK: {original_task}\n"
@@ -660,7 +671,11 @@ class Agent:
         follow up naturally after any mode.  Ctrl+C interrupts the turn.
         """
         if self.chat_mode:
+            self.ctx.done_refusals = 0
             return self._chat_run(task)
+        # The verification gate refuses at most once per turn: a model that
+        # cannot run anything must still be able to finish this task.
+        self.ctx.done_refusals = 0
         pm = getattr(self.cfg, "plan_mode", "auto")
         if pm == "always" or (
             pm == "auto" and self._complexity_score(task) >= 0.5
@@ -1037,7 +1052,8 @@ class Agent:
                     "{'type': 'answer', 'text': '...'}, or "
                     "{'done': true, 'answer': ...}.")
 
-        if obj.get("type") == "answer" or ("answer" in obj and "tool" not in obj):
+        if obj.get("type") == "answer" or (
+                "answer" in obj and "tool" not in obj and not obj.get("done")):
             # A plain conversational reply — no tool ran.
             text = str(obj.get("text") or obj.get("answer") or "").strip()
             if text and text.lower() not in (
@@ -1057,7 +1073,13 @@ class Agent:
                 answer = done.get("summary") or done.get("answer") or ""
             if not answer and isinstance(done, str):
                 answer = done
-            return ToolResult(f"DONE: {answer or ''}", should_stop=True)
+            # Route through the `done` tool so the verification gate applies
+            # to the JSON protocol exactly as it does to native tool calls.
+            args = {"summary": str(answer or "")}
+            unverified = obj.get("unverified")
+            if unverified:
+                args["unverified"] = str(unverified)
+            return dispatch(self.ctx, "done", args)
 
         tool = obj.get("tool")
         if not tool:

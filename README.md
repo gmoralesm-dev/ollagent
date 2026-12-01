@@ -42,6 +42,7 @@ It also knows when **not** to use tools — casual questions get plain conversat
 | 💾 **Resumable sessions** | conversation auto-saves; pick it back up later |
 | 🔒 **Sandboxed by default** | file access confined to your workspace; approval prompts before writes/commands |
 | 🛡️ **Small-model guardrails** | smart-quote sanitizing, truncated-response retry with automatic context growth |
+| 🧾 **`done` needs a receipt** | refuses to finish when files changed after the last command ran, unless the model says why it can't check |
 | 🧩 **Zero dependencies** | pure Python stdlib — nothing to pip install |
 
 ## 🚀 Quick start
@@ -165,6 +166,7 @@ python3 -m ollagent --help
   --benchmark [MODEL]    measure real tok/s + GPU offload, then exit
   --auto-fit             shrink --ctx so the model fits in VRAM
   --no-gpu-check         skip the CPU-bound startup warning
+  --no-verify-gate       let done finish without a run after the last edit
   --keepalive DURATION   keep the model loaded (e.g. 30m, -1 = forever)
 ```
 
@@ -184,6 +186,15 @@ Design decisions worth knowing:
 
 - **Native tool calling with JSON-prompt fallback** — models that advertise the `tools` capability use Ollama's native function calling (`message.tool_calls`), which removes fragile JSON parsing entirely. Models without it automatically fall back to the prompt-based JSON protocol.
 - **Thinking off by default (`--think` to enable)** — reasoning models like qwen3.5 can spend the whole context window thinking and return an empty answer; Ollagent disables the thinking phase unless you ask for it.
+- **The verification gate** — the system prompt asks the model to verify, and
+  small models ignore it: they edit a file, then call `done` with "I fixed it"
+  while no command ever ran. Ollagent now tracks edits and commands by
+  sequence number, and when the last edit is newer than the last command it
+  refuses `done` once and asks for a build/test run. An honest escape hatch
+  exists (`"unverified": "<why>"`), it is refused at most once per turn so a
+  model that cannot run anything still finishes, and the final line then says
+  `unverified` instead of pretending the change was checked.
+  Disable with `--no-verify-gate` or `OLLAGENT_VERIFY_GATE=0`.
 - **Smart-quote sanitizer** — small models love writing `’` instead of `'`, which breaks code. Ollagent normalizes typographic quotes on every write/edit to code files.
 - **Empty-response retry grows the context** — when a model stops with an empty reply (typically `done_reason: "length"` after a long thinking phase), shrinking the window makes it worse, so Ollagent doubles `num_ctx` (up to 32k) and retries instead.
 - **Text tool calls are accepted too** — some models advertise the `tools`
