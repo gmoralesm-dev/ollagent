@@ -66,13 +66,30 @@ class SelfIdentity:
 
     def get_prompt_block(self, max_chars: int = 1500) -> str:
         """Return a formatted markdown block for injection into the system prompt.
-        Truncates gracefully if SELF.md grows very large so context is preserved.
+
+        Reflective notes are appended at the END of SELF.md, so a prefix-only cut
+        amputates the newest lessons first and keeps the boilerplate forever.
+        When the file outgrows the budget we therefore keep the head (who I am,
+        what I value) and the tail (the most recent notes) and elide the middle,
+        snapping both cuts to line boundaries.
         """
         if not self._content:
             return ""
         text = self._content
         if len(text) > max_chars:
-            text = text[:max_chars] + "\n... [truncated for context budget]"
+            head_budget = max(1, max_chars // 3)
+            tail_budget = max(1, max_chars - head_budget)
+            head = text[:head_budget]
+            cut = head.rfind("\n")
+            if cut > 0:
+                head = head[:cut]
+            tail = text[-tail_budget:]
+            cut = tail.find("\n")
+            if cut != -1:
+                tail = tail[cut + 1:]
+            omitted = len(text) - len(head) - len(tail)
+            marker = f"\n... [{omitted} chars omitted for context budget] ...\n"
+            text = f"{head.rstrip()}{marker}{tail.lstrip()}"
         return f"=== SELF IDENTITY (from {self._path}) ===\n{text}\n======================================="
 
     def append_reflection(self, note: str, section: Optional[str] = None) -> None:
@@ -90,22 +107,35 @@ class SelfIdentity:
             self._content += f"\n- {note}"
         self._save()
 
-    def rewrite_section(self, section_name: str, new_content: str) -> None:
-        """Rewrite or insert a specific section in SELF.md."""
-        header = f"## {section_name}"
-        if header in self._content:
-            parts = self._content.split(header)
-            before = parts[0]
-            after = parts[1]
-            next_header_idx = after.find("\n## ")
-            if next_header_idx != -1:
-                remaining = after[next_header_idx:]
-            else:
-                remaining = ""
-            self._content = f"{before.rstrip()}\n\n{header}\n{new_content.strip()}{remaining}".strip()
-        else:
-            self._content = f"{self._content.rstrip()}\n\n{header}\n{new_content.strip()}".strip()
+    def rewrite_section(self, section_name: str, new_content: str) -> bool:
+        """Rewrite or insert an H2 section in SELF.md.
+
+        Matching is line-exact: rewriting "Notes" must not touch
+        "Notes & Learnings". Returns True when the section already existed,
+        False when it was created.
+        """
+        name = section_name.strip().lstrip("#").strip()
+        if not name:
+            raise ValueError("section_name must be a non-empty heading")
+        header = f"## {name}"
+        lines = self._content.splitlines()
+        start = next(
+            (i for i, line in enumerate(lines) if line.strip() == header), None
+        )
+        body = new_content.strip()
+        if start is None:
+            self._content = f"{self._content.rstrip()}\n\n{header}\n{body}".strip()
+            self._save()
+            return False
+        end = len(lines)
+        for j in range(start + 1, len(lines)):
+            if lines[j].startswith("## "):
+                end = j
+                break
+        new_lines = lines[: start + 1] + body.splitlines() + [""] + lines[end:]
+        self._content = "\n".join(new_lines).strip()
         self._save()
+        return True
 
     @property
     def path(self) -> str:

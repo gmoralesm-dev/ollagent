@@ -156,6 +156,23 @@ TOOL_SCHEMAS: List[Dict[str, Any]] = [
         },
     },
     {
+        "name": "rewrite_self_section",
+        "description": (
+            "Replace a whole section of your SELF.md journal, or create a new one. "
+            "Use this to consolidate or correct what 'remember' has appended, which "
+            "only ever adds lines. Pass the complete new body: anything you leave "
+            "out is removed."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "section": {"type": "string", "description": "Section heading without the '## ', e.g. 'My Notes & Learnings'."},
+                "content": {"type": "string", "description": "The complete new body for that section, markdown bullets included."},
+            },
+            "required": ["section", "content"],
+        },
+    },
+    {
         "name": "schedule_wake",
         "description": "Schedule yourself to wake up autonomously after a delay (in seconds) to check or do something with a specific reason.",
         "parameters": {
@@ -279,8 +296,11 @@ class ToolContext:
         real = self.resolve(path)
         if self.sandbox:
             try:
-                os.path.commonpath([real, self.workspace])
+                inside = os.path.commonpath([real, self.workspace]) == self.workspace
             except ValueError:
+                # Different drives on Windows: no common path at all.
+                inside = False
+            if not inside:
                 raise ToolError(
                     f"Path outside workspace sandbox: {real}\n"
                     f"Workspace is {self.workspace}. "
@@ -669,6 +689,29 @@ def _remember(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     return ToolResult("Self-identity store not initialized.")
 
 
+def _rewrite_self_section(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    section = str(args.get("section", "")).strip()
+    content = args.get("content")
+    if not section:
+        raise ToolError(
+            "rewrite_self_section requires a 'section' heading, e.g. 'My Notes & Learnings'."
+        )
+    if content is None or not str(content).strip():
+        raise ToolError(
+            "rewrite_self_section refuses to blank a section. Pass the full new "
+            "body, keeping every line you want to survive."
+        )
+    content = str(content)
+    if ctx.self_identity is None:
+        return ToolResult("Self-identity store not initialized.")
+    existed = ctx.self_identity.rewrite_section(section, content)
+    verb = "Rewrote" if existed else "Created"
+    return ToolResult(
+        f"{verb} SELF.md section '## {section}' "
+        f"({len(content.strip())} chars). Other sections untouched."
+    )
+
+
 def _schedule_wake(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     try:
         delay = float(args.get("delay_seconds", 60))
@@ -697,6 +740,7 @@ TOOLS: Dict[str, Callable[[ToolContext, Dict[str, Any]], ToolResult]] = {
     "fetch_web_page": _fetch_web_page,
     "run_command": _run_command,
     "remember": _remember,
+    "rewrite_self_section": _rewrite_self_section,
     "schedule_wake": _schedule_wake,
     "done": _done,
 }

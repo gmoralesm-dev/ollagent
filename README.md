@@ -40,7 +40,7 @@ It also knows when **not** to use tools — casual questions get plain conversat
 | 💬 **Chat + agent modes** | questions answered conversationally; tasks drive the tool loop |
 | ⏹️ **Stop anytime** | `Ctrl+C` halts mid-task cleanly — no broken state |
 | 💾 **Resumable sessions** | conversation auto-saves; pick it back up later |
-| 🔒 **Sandboxed by default** | file access confined to your workspace; approval prompts before writes/commands |
+| 🔒 **Workspace-confined file tools** | file tools confined to your workspace by default; writes & `run_command` require approval (unless `--yolo`) |
 | 🛡️ **Small-model guardrails** | smart-quote sanitizing, truncated-response retry with automatic context growth |
 | 🧾 **`done` needs a receipt** | refuses to finish when files changed after the last command ran, unless the model says why it can't check |
 | 🧩 **Zero dependencies** | pure Python stdlib — nothing to pip install |

@@ -139,7 +139,7 @@ def build_system_prompt(workspace: str,
             f"All file/shell work should happen inside this directory unless asked otherwise."
             f"{mem_section}\n"
             f"RULES & COGNITION\n"
-            f"- You own your identity in SELF.md. Use 'remember' tool to record insights, preferences, or project notes.\n"
+            f"- You own your identity in SELF.md. Use 'remember' to append insights, preferences, or project notes, and 'rewrite_self_section' to replace or tidy a whole section.\n"
             f"- You can schedule your own wake runs using 'schedule_wake' if you need to follow up or re-evaluate.\n"
             f"- For coding tasks: use read_file / list_files / search_files first, then edit or run as needed.\n"
             f"{_proactive_web_rule}\n"
@@ -176,7 +176,7 @@ def build_system_prompt(workspace: str,
         f'   Keep calling tools until done, then end with:\n'
         f'   {{"done": true, "answer": "<plain-text summary>"}}\n\n'
         f"RULES & COGNITION\n"
-        f"- You own your identity in SELF.md. Use 'remember' tool to record insights, preferences, or project notes.\n"
+        f"- You own your identity in SELF.md. Use 'remember' to append insights, preferences, or project notes, and 'rewrite_self_section' to replace or tidy a whole section.\n"
         f"- You can schedule your own wake runs using 'schedule_wake' if you need to follow up or re-evaluate.\n"
         f"- For coding tasks: read_file / list_files / search_files first, then\n"
         f"  edit_file / write_file / run_command. Verify before claiming done.\n"
